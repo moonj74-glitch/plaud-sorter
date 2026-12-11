@@ -1,0 +1,41 @@
+# Plaud Sorter settings. Copy this file to config.toml and change the folders.
+# Windows paths: use single quotes so backslashes are kept as written.
+
+# Where you export Plaud transcripts and summaries (.txt, .md, .docx, .pdf, .srt).
+# One folder, or a list of folders. Nothing in here is ever moved or deleted.
+inbox = 'C:\Users\jason\Documents\Plaud Exports'
+
+# Recordings Claude isn't sure about are listed here (REVIEW-QUEUE.md and review_queue.csv),
+# along with filing_log.csv, a record of everything filed.
+review_folder = 'C:\Users\jason\Documents\Plaud Review'
+
+# Usage log, run log, lock and memory of what's done. Default: _state inside review_folder.
+# state_folder = 'C:\Users\jason\AppData\Local\PlaudSorter'
+
+books_file = 'books.toml'
+
+# Folders that hold one subfolder per book. A book whose subfolder name matches its title,
+# code or one of its aliases is found automatically. A "folder" line in books.toml wins.
+book_roots = [
+  'C:\Users\jason\iCloudDrive\Books',
+  'C:\Users\jason\Dropbox\Moon Book',
+]
+
+# Recordings are copied into this subfolder of the book's folder (made if missing).
+book_subfolder = "Plaud Recordings"
+
+# Recordings Claude is at least this sure about are filed; the rest go to review.
+confidence_threshold = 0.8
+
+extensions = [".txt", ".md", ".docx", ".pdf", ".srt"]
+
+[claude]
+model = "claude-opus-5-5"
+effort = "medium"            # low | medium | high | xhigh | max
+use_fallbacks = true
+max_chars_per_file = 200000  # longer transcripts are sent as start + middle + end
+
+[limits]
+monthly_cap_usd = 50.0
+per_run_cap_usd = 10.0
+max_files_per_run = 0        # 0 = no limit

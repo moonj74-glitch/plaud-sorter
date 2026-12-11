@@ -1,0 +1,364 @@
+"""Plaud Sorter: read exported Plaud transcripts and summaries, have Claude
+decide which book each recording belongs to, and copy it into that book's
+folder. Unsure matches wait in a review queue.
+
+It only ever COPIES. It never moves, renames, edits or deletes a recording,
+and it never overwrites a file already in a book folder.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import logging
+import os
+import re
+import shutil
+from datetime import datetime
+from pathlib import Path
+
+from .ai import call_json, is_fatal
+from .budget import Budget, CapReached, cost_of_usage, estimate_cost
+from .extract import Unsupported, extract_text, fit_text
+from .util import atomic_write_json, atomic_write_text, sha256_file
+
+PROGRAM = "plaud-sorter"
+NONE = "NONE"
+MAX_ATTEMPTS = 3
+log = logging.getLogger("app")
+
+SYSTEM = """You sort voice recordings made by Jason Moon, an author, songwriter and veteran,
+into the book projects they belong to. Each recording is a Plaud transcript or summary.
+Jason often talks through a chapter, an idea, research or a memory while walking.
+
+Pick the one book below that the recording is mainly about.
+- Use "NONE" when it is not about any of these books (a meeting, a phone call, music
+  business, family logistics, or a book not on the list).
+- confidence: from 0 to 1, how sure you are. Use 0.9 or more only when the recording names
+  the book or its chapter, or its subject plainly matches only that book. When two books fit,
+  give the better one, a lower confidence, and name the other in second_choice.
+- reason: one or two sentences, from what is in the recording.
+- short_title: a few words naming what the recording is about.
+
+Books:
+{books}
+"""
+
+
+def schema(codes: list[str]) -> dict:
+    enum = codes + [NONE]
+    return {
+        "type": "object",
+        "properties": {
+            "book_code": {"type": "string", "enum": enum},
+            "confidence": {"type": "number"},
+            "second_choice": {"type": "string", "enum": enum},
+            "reason": {"type": "string"},
+            "short_title": {"type": "string"},
+        },
+        "required": ["book_code", "confidence", "second_choice", "reason", "short_title"],
+        "additionalProperties": False,
+    }
+
+
+class Settings:
+    def __init__(self, cfg: dict, base: Path):
+        def p(v: str) -> Path:
+            q = Path(os.path.expandvars(os.path.expanduser(v)))
+            return q if q.is_absolute() else (base / q)
+
+        self.p = p
+        self.inbox = [p(x) for x in (cfg["inbox"] if isinstance(cfg.get("inbox"), list) else [cfg.get("inbox", "inbox")])]
+        self.review = p(cfg.get("review_folder", "review"))
+        self.state = p(cfg.get("state_folder", str(self.review / "_state")))
+        self.books_file = p(cfg.get("books_file", "books.toml"))
+        self.book_roots = [p(x) for x in cfg.get("book_roots", [])]
+        self.subfolder = cfg.get("book_subfolder", "Plaud Recordings")
+        self.threshold = float(cfg.get("confidence_threshold", 0.8))
+        self.extensions = {e.lower() if e.startswith(".") else "." + e.lower()
+                           for e in cfg.get("extensions", [".txt", ".md", ".docx", ".pdf", ".srt"])}
+        ai = cfg.get("claude", {})
+        self.model = ai.get("model", "claude-opus-5-5")
+        self.effort = ai.get("effort", "medium")
+        self.use_fallbacks = bool(ai.get("use_fallbacks", True))
+        self.max_chars = int(ai.get("max_chars_per_file", 200_000))
+        lim = cfg.get("limits", {})
+        self.monthly_cap = float(lim.get("monthly_cap_usd", 50.0))
+        self.run_cap = float(lim.get("per_run_cap_usd", 10.0))
+        self.max_files = int(lim.get("max_files_per_run", 0))
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+
+def resolve_books(s: Settings, books: list[dict]) -> list[dict]:
+    """Give each book a folder. A folder written in books.toml wins. Otherwise
+    look in book_roots for a subfolder named with the book's code or title."""
+    subdirs = []
+    for root in s.book_roots:
+        if root.exists():
+            subdirs += [d for d in root.iterdir() if d.is_dir()]
+    out = []
+    for b in books:
+        b = dict(b)
+        if b.get("folder"):
+            b["folder"] = str(s.p(b["folder"]))
+        else:
+            code = b["code"].lower()
+            names = [_norm(n) for n in [b["title"].split("(")[0], *b.get("aliases", [])] if _norm(n)]
+            for d in subdirs:
+                name = _norm(d.name)
+                if code in name.split() or any(name == n or name.startswith(n + " ") for n in names):
+                    b["folder"] = str(d)
+                    break
+        out.append(b)
+    return out
+
+
+def load_state(path: Path) -> dict:
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return {"files": {}}
+
+
+REVIEW_COLS = ["source", "suggested_code", "confidence", "second_choice", "short_title",
+               "reason", "why_in_review", "approved_code", "done"]
+
+
+def read_review(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def write_review(s: Settings, rows: list[dict]) -> None:
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=REVIEW_COLS, extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        w.writerow(r)
+    atomic_write_text(s.review / "review_queue.csv", buf.getvalue())
+    md = ["# Plaud recordings to check", "",
+          "These were not filed automatically. To file one, type its book code in the "
+          "approved_code column of review_queue.csv (or NONE to leave it), save, then run "
+          "`python -m plaud_sorter --config config.toml --apply-review`.", ""]
+    open_rows = [r for r in rows if not r.get("done")]
+    if not open_rows:
+        md.append("Nothing waiting.")
+    for r in open_rows:
+        md.append(f"- **{r['short_title'] or Path(r['source']).name}**: suggested "
+                  f"{r['suggested_code']} ({r['confidence']}); {r['why_in_review']}")
+        md.append(f"  - File: `{r['source']}`")
+        if r.get("reason"):
+            md.append(f"  - {r['reason']}")
+    atomic_write_text(s.review / "REVIEW-QUEUE.md", "\n".join(md) + "\n")
+
+
+def safe_copy(src: Path, dest_dir: Path, digest: str) -> tuple[Path, str]:
+    """Copy src into dest_dir without overwriting anything. Returns (path, what happened)."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / src.name
+    n = 2
+    while target.exists():
+        if sha256_file(target) == digest:
+            return target, "already there"
+        target = dest_dir / f"{src.stem} (copy {n}){src.suffix}"
+        n += 1
+    shutil.copy2(src, target)
+    return target, "copied"
+
+
+def find_recordings(s: Settings) -> list[Path]:
+    out = []
+    for inbox in s.inbox:
+        if not inbox.exists():
+            log.warning("inbox not found: %s", inbox)
+            continue
+        for dirpath, dirnames, filenames in os.walk(inbox):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for name in sorted(filenames):
+                fp = Path(dirpath) / name
+                if fp.suffix.lower() in s.extensions and not name.startswith(("~$", ".")):
+                    out.append(fp)
+    return out
+
+
+def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
+        retry_failed: bool = False) -> dict:
+    books = resolve_books(s, books)
+    by_code = {b["code"]: b for b in books}
+    codes = list(by_code)
+    state_path = s.state / "processed.json"
+    state = load_state(state_path)
+    review_rows = read_review(s.review / "review_queue.csv")
+    queued = {r["source"] for r in review_rows}
+    counts = {"seen": 0, "filed": 0, "to_review": 0, "unchanged": 0, "failed": 0,
+              "would_sort": 0, "estimated_usd": 0.0, "spent_usd": 0.0, "stopped_by_cap": ""}
+    budget = Budget(s.state / "usage.jsonl", s.monthly_cap, s.run_cap)
+    system = SYSTEM.format(books="\n".join(
+        f"- {b['code']}: {b['title']}"
+        + (f" (also called: {', '.join(b['aliases'])})" if b.get("aliases") else "")
+        + (f" - {b['notes']}" if b.get("notes") else "") for b in books))
+    sch = schema(codes)
+    done = 0
+
+    for fp in find_recordings(s):
+        counts["seen"] += 1
+        key = str(fp)
+        digest = sha256_file(fp)
+        prev = state["files"].get(digest)
+        if prev:
+            # API errors are retried on later runs, up to MAX_ATTEMPTS.
+            auto_retry = prev["status"] == "error" and prev.get("attempts", 1) < MAX_ATTEMPTS
+            if not (auto_retry or (retry_failed and prev["status"] in ("error", "declined"))):
+                counts["unchanged"] += 1
+                continue
+        try:
+            text = extract_text(fp)
+        except Unsupported:
+            continue
+        except Exception as e:
+            state["files"][digest] = {"source": key, "status": "error", "note": f"could not read: {e}"}
+            counts["failed"] += 1
+            continue
+        if len(text.strip()) < 20:
+            state["files"][digest] = {"source": key, "status": "skipped", "note": "empty file"}
+            continue
+        body, partial = fit_text(text, s.max_chars)
+        est = estimate_cost(s.model, len(body), 3000)
+        if dry_run:
+            counts["would_sort"] += 1
+            counts["estimated_usd"] += est
+            log.info("would sort %s (about $%.3f)", fp, est)
+            continue
+        if s.max_files and done >= s.max_files:
+            counts["stopped_by_cap"] = f"max_files_per_run ({s.max_files}) reached"
+            break
+        try:
+            budget.check(est)
+        except CapReached as e:
+            counts["stopped_by_cap"] = str(e)
+            log.info("stopping: %s", e)
+            break
+        prompt = (f"Recording file: {fp.name}\nRecorded or exported: "
+                  f"{datetime.fromtimestamp(fp.stat().st_mtime):%Y-%m-%d}\n"
+                  + ("(Long recording: only its start, middle and end are included.)\n" if partial else "")
+                  + f"\n<recording>\n{body}\n</recording>")
+        try:
+            res = call_json(client, model=s.model, effort=s.effort, system=system, user_text=prompt,
+                            schema=sch, max_tokens=8000, use_fallbacks=s.use_fallbacks)
+        except Exception as e:
+            if is_fatal(e):
+                raise
+            log.error("API call failed for %s: %s", fp, e)
+            attempts = prev.get("attempts", 1) + 1 if prev and prev["status"] == "error" else 1
+            state["files"][digest] = {"source": key, "status": "error", "attempts": attempts,
+                                      "note": f"{type(e).__name__}: {e}"}
+            counts["failed"] += 1
+            atomic_write_json(state_path, state)
+            continue
+        cost = cost_of_usage(res.model, res.usage)
+        budget.record(program=PROGRAM, item=key, model=res.model, usage=res.usage, cost=cost, note=res.note)
+        counts["spent_usd"] += cost
+        done += 1
+        if res.data is None:
+            status = "declined" if res.stop_reason == "refusal" else "error"
+            state["files"][digest] = {"source": key, "status": status, "note": res.note}
+            counts["failed"] += 1
+            atomic_write_json(state_path, state)
+            continue
+
+        d = res.data
+        code = d.get("book_code", NONE)
+        conf = max(0.0, min(1.0, float(d.get("confidence", 0) or 0)))
+        info = {"suggested_code": code, "confidence": f"{conf:.2f}",
+                "second_choice": d.get("second_choice", ""), "short_title": d.get("short_title", ""),
+                "reason": d.get("reason", "")}
+        book = by_code.get(code)
+        why = ""
+        if code == NONE:
+            why = "Claude found no matching book"
+        elif conf < s.threshold:
+            why = f"confidence below {s.threshold:.2f}"
+        elif not book or not book.get("folder"):
+            why = f"no folder set for {code} in books.toml"
+        elif not Path(book["folder"]).exists():
+            why = f"book folder not found: {book['folder']}"
+
+        if why:
+            if key not in queued:
+                review_rows.append({"source": key, **info, "why_in_review": why,
+                                    "approved_code": "", "done": ""})
+                queued.add(key)
+            state["files"][digest] = {"source": key, "status": "review", **info,
+                                      "when": datetime.now().isoformat(timespec="seconds")}
+            counts["to_review"] += 1
+            log.info("review: %s (%s, %s)", fp.name, code, why)
+        else:
+            dest, what = safe_copy(fp, Path(book["folder"]) / s.subfolder, digest)
+            state["files"][digest] = {"source": key, "status": "filed", "dest": str(dest), **info,
+                                      "when": datetime.now().isoformat(timespec="seconds")}
+            counts["filed"] += 1
+            log.info("filed %s -> %s (%s)", fp.name, dest, what)
+        atomic_write_json(state_path, state)
+        write_review(s, review_rows)
+
+    if not dry_run:
+        atomic_write_json(state_path, state)
+        write_review(s, review_rows)
+        append_filing_log(s, state)
+    counts["estimated_usd"] = round(counts["estimated_usd"], 2)
+    counts["spent_usd"] = round(counts["spent_usd"], 4)
+    counts["month_spent_usd"] = round(budget.month_spent(), 4)
+    return counts
+
+
+def append_filing_log(s: Settings, state: dict) -> None:
+    rows = sorted(state["files"].values(), key=lambda r: r.get("when", ""))
+    buf = io.StringIO()
+    cols = ["when", "status", "source", "suggested_code", "confidence", "short_title", "dest", "note"]
+    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        w.writerow(r)
+    atomic_write_text(s.review / "filing_log.csv", buf.getvalue())
+
+
+def apply_review(s: Settings, books: list[dict]) -> dict:
+    """File the review-queue rows where Jason typed a book code in approved_code."""
+    books = resolve_books(s, books)
+    by_code = {b["code"].upper(): b for b in books}
+    rows = read_review(s.review / "review_queue.csv")
+    state_path = s.state / "processed.json"
+    state = load_state(state_path)
+    counts = {"filed": 0, "left_alone": 0, "problems": []}
+    for r in rows:
+        code = (r.get("approved_code") or "").strip().upper()
+        if r.get("done") or not code:
+            continue
+        src = Path(r["source"])
+        if code == NONE:
+            r["done"] = "left alone " + datetime.now().strftime("%Y-%m-%d")
+            counts["left_alone"] += 1
+            continue
+        book = by_code.get(code)
+        if not book or not book.get("folder") or not Path(book["folder"]).exists():
+            counts["problems"].append(f"{src.name}: no folder found for {code}")
+            continue
+        if not src.exists():
+            counts["problems"].append(f"{src.name}: recording no longer in the inbox")
+            continue
+        digest = sha256_file(src)
+        dest, what = safe_copy(src, Path(book["folder"]) / s.subfolder, digest)
+        r["done"] = f"filed to {code} " + datetime.now().strftime("%Y-%m-%d")
+        st = state["files"].setdefault(digest, {"source": str(src)})
+        st.update(status="filed", dest=str(dest), suggested_code=st.get("suggested_code", ""),
+                  note=f"approved as {code}", when=datetime.now().isoformat(timespec="seconds"))
+        counts["filed"] += 1
+        log.info("approved %s -> %s (%s)", src.name, dest, what)
+    write_review(s, rows)
+    atomic_write_json(state_path, state)
+    append_filing_log(s, state)
+    return counts
