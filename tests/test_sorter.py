@@ -185,3 +185,20 @@ def test_network_error_retried_next_run(tmp_path):
     client = FakeClient(ans("TEM", 0.95))
     main(["--config", str(cfg)], client=client)
     assert len(client.calls) == 3
+
+
+def test_save_retries_while_dropbox_holds_the_file(tmp_path, monkeypatch):
+    from plaud_sorter import util
+    real_replace, calls = util.os.replace, []
+
+    def busy_twice(src, dst):
+        calls.append(dst)
+        if len(calls) < 3:
+            raise PermissionError(5, "Access is denied")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(util.os, "replace", busy_twice)
+    monkeypatch.setattr(util.time, "sleep", lambda s: None)
+    target = tmp_path / "CATALOG.md"
+    util.atomic_write_text(target, "hello")
+    assert target.read_text(encoding="utf-8") == "hello" and len(calls) == 3
