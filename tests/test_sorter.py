@@ -249,3 +249,20 @@ def test_uncertain_multiple_books_goes_to_review_with_evidence(tmp_path, capsys)
     assert all(r["evidence"] == "mentions both books" for r in rows)
     md = (tmp_path / "review" / "REVIEW-QUEUE.md").read_text(encoding="utf-8")
     assert "Evidence: mentions both books" in md
+
+
+def test_apply_review_suggests_close_code_on_typo(tmp_path, capsys):
+    _, _, cfg = setup(tmp_path)
+    main(["--config", str(cfg)], client=FakeClient(ans("TEM", 0.5)))
+    path = tmp_path / "review" / "review_queue.csv"
+    rows = review_rows(tmp_path)
+    rows[0]["approved_code"] = "TME"  # typo for TEM
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    capsys.readouterr()
+    assert main(["--config", str(cfg), "--apply-review"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["filed"] == 0
+    assert any("did you mean TEM?" in p for p in out["problems"])
