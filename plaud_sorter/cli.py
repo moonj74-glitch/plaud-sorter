@@ -25,6 +25,7 @@ def main(argv: list[str] | None = None, client=None) -> int:
     ap.add_argument("--apply-review", action="store_true", help="file the rows you approved in review_queue.csv")
     ap.add_argument("--retry-failed", action="store_true", help="try again on recordings that failed")
     ap.add_argument("--show-books", action="store_true", help="print each book code and the folder it files to")
+    ap.add_argument("--json", action="store_true", help="with --show-books, print machine-readable JSON for scripts and AI agents")
     ap.add_argument("--usage", action="store_true", help="print this month's spend and exit")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--version", action="version", version=f"{PROGRAM} {__version__}")
@@ -41,8 +42,13 @@ def main(argv: list[str] | None = None, client=None) -> int:
                           "monthly_cap_usd": s.monthly_cap}, indent=2))
         return 0
     if args.show_books:
-        for b in resolve_books(s, books):
-            print(f"{b['code']:12} {b['folder'] or '(no folder: recordings go to review)'}")
+        resolved = resolve_books(s, books)
+        if args.json:
+            print(json.dumps({"books": [{"code": b["code"], "title": b.get("title", ""),
+                                          "folder": b.get("folder", "")} for b in resolved]}, indent=2))
+        else:
+            for b in resolved:
+                print(f"{b['code']:12} {b['folder'] or '(no folder: recordings go to review)'}")
         return 0
 
     try:

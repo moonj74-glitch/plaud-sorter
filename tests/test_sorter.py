@@ -185,3 +185,41 @@ def test_network_error_retried_next_run(tmp_path):
     client = FakeClient(ans("TEM", 0.95))
     main(["--config", str(cfg)], client=client)
     assert len(client.calls) == 3
+
+
+def test_csv_safe():
+    from plaud_sorter.util import csv_safe
+    assert csv_safe("=1+1") == "'=1+1"
+    assert csv_safe("+x") == "'+x"
+    assert csv_safe("-x") == "'-x"
+    assert csv_safe("@x") == "'@x"
+    assert csv_safe("normal text") == "normal text"
+    assert csv_safe("") == ""
+    assert csv_safe(None) == ""
+
+
+def test_csv_outputs_neutralize_formula_injection(tmp_path, capsys):
+    inbox, books_root, cfg = setup(tmp_path)
+    fake = FakeClient(
+        ans("NONE", 0.1, title="=HYPERLINK(\"http://evil\",\"x\")"),
+        ans("NONE", 0.1, title="+1"),
+        ans("NONE", 0.1, title="-cmd"),
+    )
+    assert main(["--config", str(cfg)], client=fake) == 0
+    titles = [r["short_title"] for r in review_rows(tmp_path)]
+    assert titles == ["'=HYPERLINK(\"http://evil\",\"x\")", "'+1", "'-cmd"]
+    with open(tmp_path / "review" / "filing_log.csv", encoding="utf-8") as fh:
+        log_rows = list(csv.DictReader(fh))
+    for r in log_rows:
+        for v in r.values():
+            assert not (v or "").startswith(("=", "+", "@", "\t", "\r")) or v.startswith("'")
+
+
+def test_show_books_json(tmp_path, capsys):
+    inbox, books_root, cfg = setup(tmp_path)
+    assert main(["--config", str(cfg), "--show-books", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    folders = {b["code"]: b["folder"] for b in payload["books"]}
+    assert folders["TEM"].endswith("The Excluded Middle")
+    assert folders["WPB"].endswith("Women Warriors")
+    assert folders["HIM"] == ""
