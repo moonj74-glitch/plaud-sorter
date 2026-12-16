@@ -38,6 +38,7 @@ Pick the one book below that the recording is mainly about.
   the book or its chapter, or its subject plainly matches only that book. When two books fit,
   give the better one, a lower confidence, and name the other in second_choice.
 - reason: one or two sentences, from what is in the recording.
+- evidence: quote the exact words or timestamps in the recording that point to the book (or to "NONE").
 - short_title: a few words naming what the recording is about.
 
 Books:
@@ -54,9 +55,10 @@ def schema(codes: list[str]) -> dict:
             "confidence": {"type": "number"},
             "second_choice": {"type": "string", "enum": enum},
             "reason": {"type": "string"},
+            "evidence": {"type": "string"},
             "short_title": {"type": "string"},
         },
-        "required": ["book_code", "confidence", "second_choice", "reason", "short_title"],
+        "required": ["book_code", "confidence", "second_choice", "reason", "evidence", "short_title"],
         "additionalProperties": False,
     }
 
@@ -123,7 +125,7 @@ def load_state(path: Path) -> dict:
 
 
 REVIEW_COLS = ["source", "suggested_code", "confidence", "second_choice", "short_title",
-               "reason", "why_in_review", "approved_code", "done"]
+               "reason", "evidence", "why_in_review", "approved_code", "done"]
 
 
 def read_review(path: Path) -> list[dict]:
@@ -153,6 +155,8 @@ def write_review(s: Settings, rows: list[dict]) -> None:
         md.append(f"  - File: `{r['source']}`")
         if r.get("reason"):
             md.append(f"  - {r['reason']}")
+        if r.get("evidence"):
+            md.append(f"  - Evidence: {r['evidence']}")
     atomic_write_text(s.review / "REVIEW-QUEUE.md", "\n".join(md) + "\n")
 
 
@@ -275,11 +279,14 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         conf = max(0.0, min(1.0, float(d.get("confidence", 0) or 0)))
         info = {"suggested_code": code, "confidence": f"{conf:.2f}",
                 "second_choice": d.get("second_choice", ""), "short_title": d.get("short_title", ""),
-                "reason": d.get("reason", "")}
+                "reason": d.get("reason", ""), "evidence": d.get("evidence", "")}
         book = by_code.get(code)
+        other = d.get("second_choice", "")
         why = ""
         if code == NONE:
             why = "Claude found no matching book"
+        elif other in by_code and other != code:
+            why = f"uncertain: {code} and {other} both plausible"
         elif conf < s.threshold:
             why = f"confidence below {s.threshold:.2f}"
         elif not book or not book.get("folder"):

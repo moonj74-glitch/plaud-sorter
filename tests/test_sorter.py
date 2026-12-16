@@ -20,9 +20,9 @@ title = "Held in Motion"
 """
 
 
-def ans(code, conf, title="Walk notes"):
-    return {"book_code": code, "confidence": conf, "second_choice": "NONE",
-            "reason": "Talks about it.", "short_title": title}
+def ans(code, conf, title="Walk notes", second="NONE", evidence=""):
+    return {"book_code": code, "confidence": conf, "second_choice": second,
+            "reason": "Talks about it.", "evidence": evidence, "short_title": title}
 
 
 def setup(tmp_path, threshold=0.8, per_run=10.0):
@@ -236,3 +236,16 @@ def test_usage_json_machine_readable(tmp_path, capsys):
     assert payload["month"] and payload["calls"] == 1
     assert payload["total_usd"] == 0.5
     assert payload["by_program"]["plaud-sorter"]["input_tokens"] == 10
+
+
+def test_uncertain_multiple_books_goes_to_review_with_evidence(tmp_path, capsys):
+    inbox, books_root, cfg = setup(tmp_path)
+    client = FakeClient(ans("TEM", 0.95, second="WPB", evidence="mentions both books"))
+    main(["--config", str(cfg)], client=client)
+    out = json.loads(capsys.readouterr().out)
+    assert out["filed"] == 0 and out["to_review"] == 3
+    rows = review_rows(tmp_path)
+    assert all(r["why_in_review"].startswith("uncertain:") for r in rows)
+    assert all(r["evidence"] == "mentions both books" for r in rows)
+    md = (tmp_path / "review" / "REVIEW-QUEUE.md").read_text(encoding="utf-8")
+    assert "Evidence: mentions both books" in md
