@@ -20,7 +20,7 @@ from pathlib import Path
 from .ai import call_json, is_fatal
 from .budget import Budget, CapReached, cost_of_usage, estimate_cost
 from .extract import Unsupported, extract_text, fit_text
-from .util import atomic_write_json, atomic_write_text, sha256_file
+from .util import atomic_write_json, atomic_write_text, csv_safe, sha256_file
 
 PROGRAM = "plaud-sorter"
 NONE = "NONE"
@@ -138,7 +138,7 @@ def write_review(s: Settings, rows: list[dict]) -> None:
     w = csv.DictWriter(buf, fieldnames=REVIEW_COLS, extrasaction="ignore")
     w.writeheader()
     for r in rows:
-        w.writerow(r)
+        w.writerow({k: csv_safe(v) for k, v in r.items()})
     atomic_write_text(s.review / "review_queue.csv", buf.getvalue())
     md = ["# Plaud recordings to check", "",
           "These were not filed automatically. To file one, type its book code in the "
@@ -322,7 +322,7 @@ def append_filing_log(s: Settings, state: dict) -> None:
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
     for r in rows:
-        w.writerow(r)
+        w.writerow({k: csv_safe(v) for k, v in r.items()})
     atomic_write_text(s.review / "filing_log.csv", buf.getvalue())
 
 
