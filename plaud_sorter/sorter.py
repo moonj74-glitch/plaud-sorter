@@ -352,7 +352,10 @@ def apply_review(s: Settings, books: list[dict]) -> dict:
             continue
         book = by_code.get(code)
         if not book or not book.get("folder") or not Path(book["folder"]).exists():
-            counts["problems"].append(f"{src.name}: no folder found for {code}")
+            import difflib
+            hint = difflib.get_close_matches(code, list(by_code), n=1)
+            suffix = f" (did you mean {hint[0]}?)" if hint and hint[0] != code else ""
+            counts["problems"].append(f"{src.name}: no folder found for {code}{suffix}")
             continue
         if not src.exists():
             counts["problems"].append(f"{src.name}: recording no longer in the inbox")
