@@ -223,3 +223,16 @@ def test_show_books_json(tmp_path, capsys):
     assert folders["TEM"].endswith("The Excluded Middle")
     assert folders["WPB"].endswith("Women Warriors")
     assert folders["HIM"] == ""
+
+
+def test_usage_json_machine_readable(tmp_path, capsys):
+    from plaud_sorter.budget import Budget
+    _, _, cfg = setup(tmp_path)
+    log = tmp_path / "review" / "_state" / "usage.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(json.dumps({"time": "2026-12-16T10:00:00", "program": "plaud-sorter", "cost_usd": 0.5, "input_tokens": 10, "output_tokens": 5}) + "\n", encoding="utf-8")
+    assert main(["--config", str(cfg), "--usage", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["month"] and payload["calls"] == 1
+    assert payload["total_usd"] == 0.5
+    assert payload["by_program"]["plaud-sorter"]["input_tokens"] == 10
