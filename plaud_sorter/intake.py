@@ -165,10 +165,16 @@ class Intake:
             chosen = audio + text
             try:
                 stamp = '|'.join(f'{t}:{files[t].stat().st_size}:{files[t].stat().st_mtime_ns}' for t in chosen)
-                was = self.db.execute('SELECT stamp FROM seen WHERE token=?', (chosen[0],)).fetchone()
+                was = self.db.execute('SELECT stamp, job FROM seen WHERE token=?', (chosen[0],)).fetchone()
                 if was and was['stamp'] == stamp:
-                    report['known'] += 1
-                    continue
+                    # A synced replacement can retain both the size and modification time.
+                    previous = self.db.execute('SELECT items FROM jobs WHERE id=?', (was['job'],)).fetchone()
+                    if previous:
+                        expected = {item['source']: item['digest'] for item in json.loads(previous['items']).values()}
+                        if set(expected) == set(chosen) and all(
+                                sha256_file(files[t]) == expected[t] for t in chosen):
+                            report['known'] += 1
+                            continue
                 job, fresh = self.stage(chosen)
                 with self.db:
                     self.db.execute('INSERT OR REPLACE INTO seen VALUES(?,?,?)', (chosen[0], stamp, job))

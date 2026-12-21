@@ -219,3 +219,20 @@ def test_the_page_over_http(desk):
     finally:
         box['server'].shutdown()
         t.join(5)
+
+
+def test_equal_length_replacement_with_preserved_modified_time(desk):
+    """Sync clients can keep mtime even when the exported content changes."""
+    import os
+    q, tmp = desk
+    source = tmp / 'inbox' / 'draft.txt'
+    source.write_bytes(b'Blue Garden A')
+    original = source.stat()
+    assert q.import_all()['new'] == 1
+    source.write_bytes(b'Blue Garden B')
+    os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert source.stat().st_mtime_ns == original.st_mtime_ns
+    assert q.import_all()['new'] == 1
+    assert q.import_all()['known'] == 1
+    assert len(q.rows()) == 2
+    assert source.read_bytes() == b'Blue Garden B'
