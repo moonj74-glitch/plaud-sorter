@@ -98,12 +98,18 @@ def card(queue, row):
         out.append('<details><summary>Wrong project?</summary>' + picker(queue, row, '', 'Copy it to this project instead', 'refile') + '</details>')
     elif row['state'] == 'left':
         out.append('<p>Nothing was copied.</p>' + one(queue, row, 'reopen', 'Bring it back'))
+    elif row['project'] and row['project'] not in queue.catalog:
+        out.append(f'<p>Some copies are already in {esc(row["folder"] or row["project"])}, but {esc(row["project"])} is no longer in your project list. '
+                   'Nothing was lost. To finish, put it back in books.toml, then close this program and open it again.</p>')
     elif row['project']:
         out.append(f'<p>Some copies are already in {esc(queue.catalog.get(row["project"], {}).get("title", row["project"]))}. Retrying finishes the rest and never makes a second copy.</p>')
         out.append(f'<form method="post"><input type="hidden" name="id" value="{row["id"]}"><input type="hidden" name="code" value="{esc(row["project"])}"><button name="action" value="file">Finish filing</button></form>')
     else:
         found = info['proposal']
-        if found:
+        if found and found not in queue.catalog:
+            out.append(f'<p class="error">The project suggested earlier ({esc(found)}) is no longer in your project list. Choose another project, or leave this unfiled. '
+                       'If it was taken out by mistake, put it back in books.toml, then close this program and open it again.</p>')
+        elif found:
             out.append(f'<p>{"Suggested" if info.get("clear") else "Possible, please check"}: <b>{esc(queue.catalog[found]["title"])}</b></p>')
             if not queue.catalog[found].get('folder'):
                 out.append('<p class="error">That project has no folder set yet, so it cannot be filed there.</p>')

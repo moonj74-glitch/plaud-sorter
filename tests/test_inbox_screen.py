@@ -261,3 +261,77 @@ def test_two_recordings_that_differ_only_in_capitals_wait_for_a_person(desk, mon
     tone(root / 'inbox' / 'WALK.flac', 3)
     r = q.import_all()
     assert r['new'] == 1 and [n for n, _ in r['problems']] == ['WALK']
+
+
+def without(q, code):
+    """The same queue opened again after a project was taken out of books.toml."""
+    return Intake(q.settings, [b for c, b in q.catalog.items() if c != code], q.database)
+
+
+def test_a_project_removed_from_the_list_does_not_take_the_page_down(desk):
+    q, root = desk
+    fill(root)
+    q.import_all()
+    before, rows = snap(root / 'inbox'), q.rows()
+    ready, box = threading.Event(), {}
+
+    def run():
+        mine = without(q, 'BLUE')
+        with serve(mine) as server:
+            box['server'] = server
+            ready.set()
+            server.serve_forever()
+        mine.db.close()
+    t = threading.Thread(target=run)
+    t.start()
+    ready.wait(5)
+    try:
+        at = f'127.0.0.1:{box["server"].server_port}'
+
+        def ask(method, **form):
+            c = http.client.HTTPConnection(at, timeout=5)
+            c.request(method, '/', urlencode(form) or None,
+                      {'Origin': 'http://' + at, 'Content-Type': 'application/x-www-form-urlencoded'} if form else {})
+            r = c.getresponse()
+            return r.status, r.read().decode()
+
+        status, text = ask('GET')
+        assert status == 200 and 'project suggested earlier (BLUE) is no longer in your project list' in text
+        assert 'Oak Forest' in text, 'the other items are still there'
+        assert text.count(' selected') == 1, 'nothing is chosen for him in place of the removed project'
+        assert q.rows() == rows, 'looking changes nothing'
+        job = by_title(q)['0/walk one.wav']['id']
+        status, text = ask('POST', action='file', id=job, code='BLUE')
+        assert status == 200 and 'Could not finish' in text and q.rows() == rows
+        status, text = ask('POST', action='clear')
+        assert status == 200 and '1 filed' in text and not list((root / 'blue').iterdir())
+        assert by_title(q)['0/walk one.wav']['state'] == 'review'
+        for form in (dict(action='leave', id=job), dict(action='reopen', id=job), dict(action='file', id=job, code='OAK')):
+            assert ask('POST', **form)[0] == 200
+    finally:
+        box['server'].shutdown()
+        t.join(5)
+    assert by_title(q)['0/walk one.wav']['project'] == 'OAK'
+    assert snap(root / 'inbox') == before
+
+
+def test_a_half_finished_item_whose_project_was_removed_says_how_to_go_on(desk, monkeypatch):
+    q, root = desk
+    fill(root)
+    q.import_all()
+    job = by_title(q)['0/walk one.wav']['id']
+    with monkeypatch.context() as m:
+        m.setattr(q, 'register', lambda *a: (_ for _ in ()).throw(RuntimeError('busy')))
+        with pytest.raises(RuntimeError):
+            q.route(job, 'BLUE')
+    kept = snap(root / 'blue')
+    later = without(q, 'BLUE')
+    with closing(later.db):
+        text = page(later)
+        assert 'BLUE is no longer in your project list' in text and 'Finish filing' not in text
+    assert 'Finish filing' in page(q)  # put back in books.toml
+    q.route(job, 'BLUE')
+    assert snap(root / 'blue') == kept and by_title(q)['0/walk one.wav']['state'] == 'filed'
+    later = without(q, 'BLUE')
+    with closing(later.db):
+        assert 'In BLUE' in page(later)

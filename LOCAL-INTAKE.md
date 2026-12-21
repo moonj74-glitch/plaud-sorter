@@ -18,7 +18,7 @@ Open the address it prints. Press Ctrl+C to stop it.
 
 - **Bring in all new exports** reads the export folder and its subfolders. A recording and a transcript with the same name in the same folder stay together. Pressing it again never adds anything twice. Files it cannot read are listed with the reason.
 - **File the clear matches** files only items marked *Suggested*: the project is named in the file, or the scheduled sorter was already sure of it, and nothing disagrees.
-- **Needs your choice** shows the suggestion and the reason for it. Choose a project, or leave it unfiled. An unfiled item can be brought back.
+- **Needs your choice** shows the suggestion and the reason for it. Choose a project, or leave it unfiled. An unfiled item can be brought back. If the suggested project has since been taken out of `books.toml`, the page says so and waits for you to choose.
 - **Did not finish** keeps anything that was interrupted. Finishing it reuses copies already made.
 - **Wrong project?** makes checked copies in the right project. The first copies stay, because this program never deletes; the page says where they are.
 
