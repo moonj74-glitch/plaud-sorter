@@ -63,7 +63,7 @@ py -m plaud_sorter --config config.toml --usage          # this month's spend so
 
 ### Working through the review list
 
-Open `review_queue.csv` in Excel. For each recording you want filed, type the book code in the `approved_code` column (or `NONE` to leave it where it is). Save, then run `--apply-review`. Those rows are copied and marked done; blank rows stay on the list.
+Open `review_queue.csv` in Excel. For each recording you want filed, type the book code in the `approved_code` column (or `NONE` to leave it where it is). Save, then run `--apply-review`. Those rows are copied and marked done; blank rows stay on the list. If the list is open in Excel while the sorter runs, new recordings are added to it after you close it. A recording that couldn't be copied into its book folder is listed too, so it isn't paid for again.
 
 ## Run it in the background on a schedule
 
@@ -73,15 +73,17 @@ Open `review_queue.csv` in Excel. For each recording you want filed, type the bo
 schtasks /Create /TN "Plaud Sorter" /SC HOURLY /TR "\"%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe\" -m plaud_sorter --config \"C:\Tools\plaud-sorter\config.toml\""
 ```
 
-Change the `pythonw.exe` path to match your Python (`where pythonw` shows it). Two runs never overlap.
+Change the `pythonw.exe` path to match your Python (`where pythonw` shows it). Two runs never overlap, however long one takes. (`run.lock` stays in the state folder; that is normal.)
 
 ## Spending caps
 
-In `config.toml`, under `[limits]`: `monthly_cap_usd`, `per_run_cap_usd`, and optional `max_files_per_run`. It estimates each call first and won't start one that could pass a cap. Every call's real cost goes into `_state/usage.jsonl`, which the monthly total is counted from.
+In `config.toml`, under `[limits]`: `monthly_cap_usd`, `per_run_cap_usd`, and optional `max_files_per_run`. Before each call it works out the most that call could cost and won't start one that could pass a cap. That is on the high side on purpose: about $0.40 or more for each recording with Claude Opus 5.5, though a typical one costs a few cents. `--dry-run` adds up those highest amounts. Every call's real cost, a declined first try included, goes into `_state/usage.jsonl`, which the monthly total is counted from. If a call breaks off, or the PC stops in the middle of one, the most it could have cost is counted; the real figure is in the Claude Console. A model with no listed price is refused.
+
+These caps and this log are Plaud Sorter's own. What the other programs spend isn't counted here, and what it spends isn't counted in theirs.
 
 The model and effort are set under `[claude]` (Claude Opus 5.5 at medium effort by default; $4 in, $20 out per million tokens). Very long transcripts (over 200,000 characters) are sent as their start, middle and end.
 
-If a request is declined by Claude's safety checks, the API retries it once on a fallback model in the same call; if it is still declined, the recording is marked declined and tried again only with `--retry-failed`. Network and overload errors are retried on the next run, up to 3 times. A wrong or missing API key, or an empty credit balance, stops the run without marking any file.
+If a request is declined by Claude's safety checks, the API retries it once on Claude Opus 5 in the same call; if it is still declined, the recording is marked declined and tried again only with `--retry-failed`. Network and overload errors, and answers that can't be used, are tried again on the next run, up to 3 times in all. A wrong or missing API key, or an empty credit balance, stops the run without marking any file.
 
 ## The recording inbox
 

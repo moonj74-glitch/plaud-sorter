@@ -82,7 +82,7 @@ def test_sorts_copies_and_queues(tmp_path, capsys):
     assert (tmp_path / "review" / "REVIEW-QUEUE.md").exists()
     assert (tmp_path / "review" / "filing_log.csv").exists()
     assert snapshot(inbox) == before  # inbox untouched
-    assert client.calls[0]["fallbacks"] == "default"
+    assert client.calls[0]["fallbacks"] == [{"model": "claude-opus-5", "max_tokens": 8000}]
     assert "WPB" in client.calls[0]["output_config"]["format"]["schema"]["properties"]["book_code"]["enum"]
 
 
@@ -154,7 +154,7 @@ def test_refusal_and_errors_do_not_stop_the_run(tmp_path, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["failed"] == 2 and out["filed"] == 1
     usage = (tmp_path / "review" / "_state" / "usage.jsonl").read_text().splitlines()
-    assert len(usage) == 2  # the refusal still costs something; the exception does not
+    assert len(usage) == 3  # the refusal costs something, and so may a call that broke off
     client2 = FakeClient(ans("TEM", 0.95))
     main(["--config", str(cfg), "--retry-failed"], client=client2)
     assert len(client2.calls) == 2

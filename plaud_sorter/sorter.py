@@ -11,14 +11,15 @@ import csv
 import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
 from datetime import datetime
 from pathlib import Path
 
-from .ai import call_json, is_fatal
-from .budget import Budget, CapReached, cost_of_usage, estimate_cost
+from .ai import call_json, cost_nothing, is_fatal
+from .budget import Budget, CapReached, PriceUnknown, attempts, cost_of_usage, estimate_cost, price_for
 from .extract import Unsupported, extract_text, fit_text
 from .util import atomic_write_json, atomic_write_text, csv_safe, sha256_file
 
@@ -63,6 +64,16 @@ def schema(codes: list[str]) -> dict:
     }
 
 
+def _limit(value, name: str, low: float) -> float:
+    try:
+        n = math.nan if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError):
+        n = math.nan
+    if not math.isfinite(n) or n < low:
+        raise RuntimeError(f"config.toml: {name} must be a number, {low:g} or more, not {value!r}")
+    return n
+
+
 class Settings:
     def __init__(self, cfg: dict, base: Path):
         def p(v: str) -> Path:
@@ -83,11 +94,11 @@ class Settings:
         self.model = ai.get("model", "claude-opus-5-5")
         self.effort = ai.get("effort", "medium")
         self.use_fallbacks = bool(ai.get("use_fallbacks", True))
-        self.max_chars = int(ai.get("max_chars_per_file", 200_000))
+        self.max_chars = int(_limit(ai.get("max_chars_per_file", 200_000), "max_chars_per_file", 1000))
         lim = cfg.get("limits", {})
-        self.monthly_cap = float(lim.get("monthly_cap_usd", 50.0))
-        self.run_cap = float(lim.get("per_run_cap_usd", 10.0))
-        self.max_files = int(lim.get("max_files_per_run", 0))
+        self.monthly_cap = _limit(lim.get("monthly_cap_usd", 50.0), "monthly_cap_usd", 0)
+        self.run_cap = _limit(lim.get("per_run_cap_usd", 10.0), "per_run_cap_usd", 0)
+        self.max_files = int(_limit(lim.get("max_files_per_run", 0), "max_files_per_run", 0))
 
 
 def _norm(s: str) -> str:
@@ -160,6 +171,23 @@ def write_review(s: Settings, rows: list[dict]) -> None:
     atomic_write_text(s.review / "REVIEW-QUEUE.md", "\n".join(md) + "\n")
 
 
+def queue_reviews(s: Settings, state: dict) -> None:
+    """Put recordings Claude wasn't sure about on the review list. The list is read again each time, so codes typed
+    into it during a run are kept. If it is open in Excel, the rows wait in the state file for the next save."""
+    waiting = [e for e in state["files"].values() if e.get("listed") is False]
+    rows = read_review(s.review / "review_queue.csv")
+    on_it = {r["source"] for r in rows if not r.get("done")}
+    rows += [{**{c: e.get(c, "") for c in REVIEW_COLS}, "approved_code": "", "done": ""}
+             for e in waiting if e["source"] not in on_it]
+    try:
+        write_review(s, rows)
+    except PermissionError:
+        log.warning("review_queue.csv is open in another program; %d recording(s) will be added to it later", len(waiting))
+        return
+    for e in waiting:
+        e.pop("listed")
+
+
 def safe_copy(src: Path, dest_dir: Path, digest: str) -> tuple[Path, str]:
     """Copy src into dest_dir without overwriting anything. Returns (path, what happened)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -170,7 +198,11 @@ def safe_copy(src: Path, dest_dir: Path, digest: str) -> tuple[Path, str]:
             return target, "already there"
         target = dest_dir / f"{src.stem} (copy {n}){src.suffix}"
         n += 1
-    shutil.copy2(src, target)
+    try:
+        shutil.copy2(src, target)
+    except OSError:
+        target.unlink(missing_ok=True)  # don't leave half a file in the book's folder
+        raise
     return target, "copied"
 
 
@@ -196,11 +228,17 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
     codes = list(by_code)
     state_path = s.state / "processed.json"
     state = load_state(state_path)
-    review_rows = read_review(s.review / "review_queue.csv")
-    queued = {r["source"] for r in review_rows}
     counts = {"seen": 0, "filed": 0, "to_review": 0, "unchanged": 0, "failed": 0,
               "would_sort": 0, "estimated_usd": 0.0, "spent_usd": 0.0, "stopped_by_cap": ""}
     budget = Budget(s.state / "usage.jsonl", s.monthly_cap, s.run_cap)
+    try:
+        for m in attempts(s.model, s.use_fallbacks):
+            price_for(m)
+    except PriceUnknown as e:
+        raise RuntimeError(str(e)) from None
+    if not dry_run and budget.assume_spent("an earlier run stopped during this call"):
+        log.warning("an earlier run stopped in the middle of a call; the most it could have cost is counted")
+        budget.run_spent = 0.0  # that was the earlier run's money
     system = SYSTEM.format(books="\n".join(
         f"- {b['code']}: {b['title']}"
         + (f" (also called: {', '.join(b['aliases'])})" if b.get("aliases") else "")
@@ -211,7 +249,13 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
     for fp in find_recordings(s):
         counts["seen"] += 1
         key = str(fp)
-        digest = sha256_file(fp)
+        try:
+            digest = sha256_file(fp)
+            recorded = datetime.fromtimestamp(fp.stat().st_mtime)
+        except (OSError, ValueError, OverflowError) as e:  # still being exported, or moved since the folder was listed
+            log.warning("skipped this time, could not be read: %s (%s)", fp, e)
+            counts["failed"] += 1
+            continue
         prev = state["files"].get(digest)
         if prev:
             # API errors are retried on later runs, up to MAX_ATTEMPTS.
@@ -231,47 +275,62 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             state["files"][digest] = {"source": key, "status": "skipped", "note": "empty file"}
             continue
         body, partial = fit_text(text, s.max_chars)
-        est = estimate_cost(s.model, len(body), 3000)
+        prompt = (f"Recording file: {fp.name}\nRecorded or exported: {recorded:%Y-%m-%d}\n"
+                  + ("(Long recording: only its start, middle and end are included.)\n" if partial else "")
+                  + f"\n<recording>\n{body}\n</recording>")
+        tries = prev.get("attempts", 1) if prev and prev["status"] == "error" else 0
+        est = estimate_cost(s.model, system + prompt + json.dumps(sch), use_fallbacks=s.use_fallbacks)
         if dry_run:
             counts["would_sort"] += 1
             counts["estimated_usd"] += est
-            log.info("would sort %s (about $%.3f)", fp, est)
+            log.info("would sort %s (at most $%.3f)", fp, est)
             continue
         if s.max_files and done >= s.max_files:
             counts["stopped_by_cap"] = f"max_files_per_run ({s.max_files}) reached"
             break
         try:
-            budget.check(est)
+            budget.begin(est, program=PROGRAM, item=key, model=s.model)
         except CapReached as e:
             counts["stopped_by_cap"] = str(e)
             log.info("stopping: %s", e)
             break
-        prompt = (f"Recording file: {fp.name}\nRecorded or exported: "
-                  f"{datetime.fromtimestamp(fp.stat().st_mtime):%Y-%m-%d}\n"
-                  + ("(Long recording: only its start, middle and end are included.)\n" if partial else "")
-                  + f"\n<recording>\n{body}\n</recording>")
         try:
             res = call_json(client, model=s.model, effort=s.effort, system=system, user_text=prompt,
-                            schema=sch, max_tokens=8000, use_fallbacks=s.use_fallbacks)
+                            schema=sch, use_fallbacks=s.use_fallbacks)
         except Exception as e:
+            if cost_nothing(e):
+                budget.cancel()
+            else:
+                counts["spent_usd"] += budget.assume_spent(type(e).__name__)
             if is_fatal(e):
+                if done:
+                    queue_reviews(s, state)
+                    atomic_write_json(state_path, state)
                 raise
             log.error("API call failed for %s: %s", fp, e)
-            attempts = prev.get("attempts", 1) + 1 if prev and prev["status"] == "error" else 1
-            state["files"][digest] = {"source": key, "status": "error", "attempts": attempts,
+            state["files"][digest] = {"source": key, "status": "error", "attempts": tries + 1,
                                       "note": f"{type(e).__name__}: {e}"}
             counts["failed"] += 1
             atomic_write_json(state_path, state)
             continue
-        cost = cost_of_usage(res.model, res.usage)
-        budget.record(program=PROGRAM, item=key, model=res.model, usage=res.usage, cost=cost, note=res.note)
+        try:
+            cost = cost_of_usage(res.model, res.usage)
+            budget.record(program=PROGRAM, item=key, model=res.model, usage=res.usage, cost=cost, note=res.note)
+        except PriceUnknown as e:
+            cost = budget.assume_spent(f"answered by {res.model}, which has no listed price")
+            log.error("%s", e)
+            counts["stopped_by_cap"] = f"a call was answered by {res.model}, which has no listed price"
         counts["spent_usd"] += cost
         done += 1
         if res.data is None:
             status = "declined" if res.stop_reason == "refusal" else "error"
             state["files"][digest] = {"source": key, "status": status, "note": res.note}
+            if status == "error":
+                state["files"][digest]["attempts"] = tries + 1
             counts["failed"] += 1
             atomic_write_json(state_path, state)
+            if counts["stopped_by_cap"]:
+                break
             continue
 
         d = res.data
@@ -293,28 +352,29 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             why = f"no folder set for {code} in books.toml"
         elif not Path(book["folder"]).exists():
             why = f"book folder not found: {book['folder']}"
+        else:
+            try:
+                dest, what = safe_copy(fp, Path(book["folder"]) / s.subfolder, digest)
+            except OSError as e:  # the answer is paid for, so keep it
+                why = f"could not be copied to {code} ({type(e).__name__}); approve it to try again"
 
         if why:
-            if key not in queued:
-                review_rows.append({"source": key, **info, "why_in_review": why,
-                                    "approved_code": "", "done": ""})
-                queued.add(key)
-            state["files"][digest] = {"source": key, "status": "review", **info,
+            state["files"][digest] = {"source": key, "status": "review", **info, "why_in_review": why, "listed": False,
                                       "when": datetime.now().isoformat(timespec="seconds")}
             counts["to_review"] += 1
             log.info("review: %s (%s, %s)", fp.name, code, why)
         else:
-            dest, what = safe_copy(fp, Path(book["folder"]) / s.subfolder, digest)
             state["files"][digest] = {"source": key, "status": "filed", "dest": str(dest), **info,
                                       "when": datetime.now().isoformat(timespec="seconds")}
             counts["filed"] += 1
             log.info("filed %s -> %s (%s)", fp.name, dest, what)
-        atomic_write_json(state_path, state)
-        write_review(s, review_rows)
+        atomic_write_json(state_path, state)  # after every file, so a paid answer is never lost
+        if counts["stopped_by_cap"]:
+            break
 
     if not dry_run:
+        queue_reviews(s, state)
         atomic_write_json(state_path, state)
-        write_review(s, review_rows)
         append_filing_log(s, state)
     counts["estimated_usd"] = round(counts["estimated_usd"], 2)
     counts["spent_usd"] = round(counts["spent_usd"], 4)
@@ -330,7 +390,10 @@ def append_filing_log(s: Settings, state: dict) -> None:
     w.writeheader()
     for r in rows:
         w.writerow({k: csv_safe(v) for k, v in r.items()})
-    atomic_write_text(s.review / "filing_log.csv", buf.getvalue())
+    try:
+        atomic_write_text(s.review / "filing_log.csv", buf.getvalue())
+    except PermissionError:
+        log.warning("filing_log.csv is open in another program; it will be brought up to date later")
 
 
 def apply_review(s: Settings, books: list[dict]) -> dict:
