@@ -1,6 +1,11 @@
-"""Optional offline review queue. No provider, background worker, or portal restart."""
+"""Optional offline review queue. No provider, background worker, or portal restart.
+
+Files are only ever read from the export folder and copied to a project folder. Nothing is moved,
+renamed, overwritten or deleted. Every copy is checked byte for byte before it counts as filed.
+"""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -12,6 +17,8 @@ from pathlib import Path
 
 from .extract import TEXT_EXTS, extract_text
 from .util import sha256_file
+
+MAX_LISTED = 5000
 
 AUDIO = {'.wav', '.m4a', '.mp3', '.flac', '.webm', '.ogg'}
 TEXT = TEXT_EXTS | {'.pdf', '.docx'}
@@ -63,9 +70,46 @@ def publish_copy(src, dest, digest):
     try:
         if sha256_file(temp) != digest:
             raise ValueError('The source changed. Review the new export separately.')
-        os.link(temp, dest)
+        try:
+            os.link(temp, dest)
+        except OSError:
+            # Some drives (exFAT, some network shares) have no hard links. A Windows rename is also
+            # all-or-nothing and refuses to replace an existing file; elsewhere the error stands.
+            if os.name != 'nt' or dest.exists():
+                raise
+            os.rename(temp, dest)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def free_name(folder, name, digest):
+    """The export's own name, or "name (copy 2).ext" when a different file already has it.
+    An identical file that is already there is reused, so a retry never makes a second copy."""
+    first = Path(name)
+    n = 1
+    while True:
+        out = folder / (first.name if n == 1 else f'{first.stem} (copy {n}){first.suffix}')
+        if not out.exists() and not out.is_symlink():
+            return out
+        if out.is_file() and not out.is_symlink() and sha256_file(out) == digest:
+            return out
+        n += 1
+
+
+def plain(exc):
+    """What went wrong, in words that say what to do next."""
+    code = getattr(exc, 'errno', None)
+    if code == errno.ENOSPC or 'disk full' in str(exc).lower():
+        return 'The disk is full, so the copy was not finished. Free some space, then retry.'
+    if isinstance(exc, PermissionError):
+        return 'Windows would not allow this file or folder to be used. Close other programs that have it open, then retry.'
+    if isinstance(exc, FileNotFoundError):
+        return 'A file or folder is missing. Check that the export and the project folder are still there, then retry.'
+    if isinstance(exc, RuntimeError):
+        return 'Recording Command Center is using this library right now. Wait or close it, then retry.'
+    if isinstance(exc, OSError):
+        return f'The copy was interrupted ({exc.strerror or exc}). Nothing was lost. Retry.'
+    return str(exc)
 
 
 class Intake:
@@ -82,12 +126,89 @@ class Intake:
         self.db.execute('''CREATE TABLE IF NOT EXISTS jobs(
           id TEXT PRIMARY KEY, items TEXT, info TEXT, state TEXT,
           project TEXT, folder TEXT, error TEXT, recording INTEGER, dbpath TEXT)''')
+        have = {r[1] for r in self.db.execute('PRAGMA table_info(jobs)')}
+        if 'placed' not in have:  # queues made by the first version of this screen
+            self.db.execute('ALTER TABLE jobs ADD COLUMN placed TEXT')
+        self.db.execute('CREATE TABLE IF NOT EXISTS seen(token TEXT PRIMARY KEY, stamp TEXT, job TEXT)')
         self.db.commit()
 
     def choices(self):
-        return {f'{i}/{p.name}': p for i, root in enumerate(self.settings.inbox)
-                if root.is_dir() for p in sorted(root.iterdir()) if p.is_file()
-                and not p.is_symlink() and p.suffix.lower() in AUDIO | TEXT}
+        out = {}
+        for i, root in enumerate(self.settings.inbox):
+            if not root.is_dir():
+                continue
+            for at, folders, names in os.walk(root):
+                folders[:] = sorted(d for d in folders if not d.startswith('.'))
+                for name in sorted(names):
+                    f = Path(at) / name
+                    if (f.suffix.lower() in AUDIO | TEXT and not name.startswith(('.', '~$'))
+                            and f.is_file() and not f.is_symlink()):
+                        out[f'{i}/{f.relative_to(root).as_posix()}'] = f
+                        if len(out) >= MAX_LISTED:
+                            return out
+        return out
+
+    def import_all(self):
+        """Put every new export in the queue. A recording and a transcript with the same name in the same
+        folder travel together. Returns counts and, for each file that could not be read, why."""
+        files = self.choices()
+        groups = {}
+        for token, f in files.items():
+            groups.setdefault(str(Path(token).with_suffix('')), []).append(token)
+        report = {'new': 0, 'known': 0, 'problems': []}
+        for tokens in groups.values():
+            audio = [t for t in tokens if files[t].suffix.lower() in AUDIO]
+            text = [t for t in tokens if t not in audio]
+            if len(audio) > 1 or len(text) > 1:
+                report['problems'].append((files[tokens[0]].stem, 'Several files share this name. Pair them by hand below.'))
+                continue
+            chosen = audio + text
+            try:
+                stamp = '|'.join(f'{t}:{files[t].stat().st_size}:{files[t].stat().st_mtime_ns}' for t in chosen)
+                was = self.db.execute('SELECT stamp FROM seen WHERE token=?', (chosen[0],)).fetchone()
+                if was and was['stamp'] == stamp:
+                    report['known'] += 1
+                    continue
+                job, fresh = self.stage(chosen)
+                with self.db:
+                    self.db.execute('INSERT OR REPLACE INTO seen VALUES(?,?,?)', (chosen[0], stamp, job))
+                report['new' if fresh else 'known'] += 1
+            except Exception as e:
+                report['problems'].append((files[chosen[0]].name, plain(e)))
+        return report
+
+    def earlier(self, digest):
+        """What the scheduled sorter already decided about this exact transcript. Costs nothing: it only
+        reads that program's own record."""
+        try:
+            files = json.loads((self.settings.state / 'processed.json').read_text(encoding='utf-8'))['files']
+            r = files.get(digest) or {}
+            code = r.get('suggested_code')
+            if code not in self.catalog:
+                return None
+            return {'code': code, 'confidence': float(r.get('confidence') or 0), 'second': r.get('second_choice') or '',
+                    'reason': str(r.get('reason') or '')[:400], 'dest': r.get('dest') if r.get('status') == 'filed' else None}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    def propose(self, words, digest):
+        """One suggestion, how sure it is, and why. Two sources that disagree leave the choice to the reader."""
+        info = suggest(words, self.catalog.values())
+        past = self.earlier(digest) if digest else None
+        info['earlier'] = past
+        named = info['proposal']
+        if past:
+            firm = past['confidence'] >= self.settings.threshold and past['second'] not in self.catalog
+            if past['code'] in info['evidence'] and firm:
+                info['proposal'] = past['code']
+            elif not info['evidence']:
+                info['proposal'] = past['code']
+            elif named and named != past['code']:
+                info['proposal'] = None
+            info['clear'] = bool(info['proposal']) and firm and past['code'] == info['proposal']
+        else:
+            info['clear'] = bool(named)
+        return info
 
     def rows(self):
         return [dict(r) for r in self.db.execute('SELECT * FROM jobs ORDER BY rowid DESC')]
@@ -122,21 +243,21 @@ class Intake:
                 except Exception as e:
                     raise ValueError('Transcript could not be read. Re-export it and retry.') from e
                 if not text.strip() or '\x00' in text or '\ufffd' in text:
-                    raise ValueError('Missing or damaged transcript. Re-export as UTF-8.')
+                    raise ValueError('This transcript is blank or damaged. Export it again.')
             items[kind] = dict(source=token, name=src.name, digest=digest, ext=ext, size=size)
         if 'sha256' in metadata and ('audio' not in items or metadata['sha256'] != items['audio']['digest']):
             raise ValueError('Recording hash does not match its metadata.')
         identity = '|'.join(k + ':' + items[k]['digest'] for k in sorted(items))
         job = hashlib.sha256(identity.encode()).hexdigest()
-        info = dict(title=title, **suggest(' '.join([title, *[x['name'] for x in items.values()], text]), self.catalog.values()))
+        info = dict(title=title, **self.propose(' '.join([title, *[x['name'] for x in items.values()], text]),
+                                                items.get('transcript', {}).get('digest')))
         with self.db:
             created = self.db.execute('INSERT OR IGNORE INTO jobs(id,items,info,state) VALUES(?,?,?,?)',
                                       (job, json.dumps(items), json.dumps(info), 'review')).rowcount
         return job, bool(created)
 
-    def route(self, job, code):
-        row = self.db.execute('SELECT * FROM jobs WHERE id=?', (job,)).fetchone()
-        if not row or code not in self.catalog or not self.catalog[code].get('folder'):
+    def destination(self, code):
+        if code not in self.catalog or not self.catalog[code].get('folder'):
             raise ValueError('Select a project with a configured folder.')
         folder = Path(self.catalog[code]['folder'])
         if not folder.is_dir() or folder.is_symlink():
@@ -147,35 +268,109 @@ class Intake:
         dest = folder.resolve() / sub
         if dest.is_symlink() or dest.resolve().parent != folder.resolve():
             raise ValueError('Project subfolder is linked. Check the destination.')
-        if row['project'] and (row['project'],row['folder'],row['dbpath']) != (code,str(dest),str(self.database)):
-            raise ValueError('Retry must use the originally confirmed project and library.')
-        if row['state'] == 'filed':
+        return dest
+
+    def leave(self, job):
+        """Not for any project. Nothing is copied; it can be brought back."""
+        with self.db:
+            return bool(self.db.execute("UPDATE jobs SET state='left',error=NULL WHERE id=? AND state IN ('review','retry') AND project IS NULL", (job,)).rowcount)
+
+    def reopen(self, job):
+        with self.db:
+            return bool(self.db.execute("UPDATE jobs SET state='review' WHERE id=? AND state='left'", (job,)).rowcount)
+
+    def route_clear(self):
+        """File every item whose suggestion is clear and whose folder is ready. Stops for nothing; reports each."""
+        done, problems = 0, []
+        for r in self.rows():
+            info = json.loads(r['info'])
+            if r['state'] != 'review' or not info.get('clear') or not self.catalog.get(info['proposal'], {}).get('folder'):
+                continue
+            try:
+                self.route(r['id'], info['proposal'])
+                done += 1
+            except Exception as e:
+                problems.append((next(iter(json.loads(r['items']).values()))['name'], plain(e)))
+        return done, problems
+
+    def route(self, job, code, refile=False):
+        row = self.db.execute('SELECT * FROM jobs WHERE id=?', (job,)).fetchone()
+        if not row or row['state'] == 'left':
+            raise ValueError('This item is not waiting to be filed. Refresh the page.')
+        dest = self.destination(code)
+        moving = refile and row['state'] == 'filed' and row['project'] != code
+        if row['project'] and not moving and (row['project'],row['folder'],row['dbpath']) != (code,str(dest),str(self.database)):
+            raise ValueError('Some copies are already in ' + str(row['project']) + '. Finish there first, then change the project.')
+        if row['state'] == 'filed' and not moving:
             return row['recording']
+        if moving:
+            return self._refile(row, code, dest)
         with self.db:
             changed = self.db.execute("""UPDATE jobs SET state='copying', project=?,folder=?,dbpath=?,error=NULL
                 WHERE id=? AND (project IS NULL OR (project=? AND folder=? AND dbpath=?)) AND state!='filed'""",
                 (code,str(dest),str(self.database),job,code,str(dest),str(self.database))).rowcount
             if not changed:
                 raise ValueError('Queue changed. Refresh before continuing.')
+        placed = json.loads(row['placed'] or '{}')
         try:
-            dest.mkdir(exist_ok=True)
-            paths = {}
             items = json.loads(row['items'])
-            for kind, item in items.items():
-                src = self.choices().get(item['source'])
-                out = dest / (kind + '-' + item['digest'] + item['ext'])
-                if src is None and not out.exists():
-                    raise ValueError('Original is missing. Restore it before retrying.')
-                publish_copy(src, out, item['digest'])
-                paths[kind] = out
+            paths = self._copy(items, dest, placed, lambda: self._remember(job, placed))
             rid = self.register(paths, items) if 'audio' in paths else None
             with self.db:
                 self.db.execute("UPDATE jobs SET state='filed',recording=?,error=NULL WHERE id=?", (rid,job))
             return rid
         except Exception as e:
             with self.db:
-                self.db.execute("UPDATE jobs SET state='retry',error=? WHERE id=?", (str(e),job))
+                self.db.execute("UPDATE jobs SET state='retry',error=? WHERE id=?", (plain(e),job))
+                if not placed:  # nothing was copied, so the project can still be changed freely
+                    self.db.execute('UPDATE jobs SET project=NULL,folder=NULL,dbpath=NULL WHERE id=?', (job,))
             raise
+
+    def _remember(self, job, placed):
+        with self.db:
+            self.db.execute('UPDATE jobs SET placed=? WHERE id=?', (json.dumps(placed), job))
+
+    def _copy(self, items, dest, placed, note):
+        dest.mkdir(exist_ok=True)
+        paths = {}
+        choices = self.choices()
+        for kind, item in items.items():
+            old = Path(placed[kind]) if kind in placed else None
+            if old and old.parent == dest and old.is_file() and sha256_file(old) == item['digest']:
+                paths[kind] = old
+                continue
+            src = choices.get(item['source'])
+            out = free_name(dest, item['name'], item['digest'])
+            if src is None and not out.exists():
+                raise ValueError('Original is missing. Restore it before retrying.')
+            publish_copy(src, out, item['digest'])
+            paths[kind] = out
+            placed[kind] = str(out)
+            note()
+        return paths
+
+    def _refile(self, row, code, dest):
+        """Filed to the wrong project: make checked copies in the right one. The first copies stay where
+        they are (this program never deletes), and the recording library keeps working."""
+        items = json.loads(row['items'])
+        placed = {}
+        old = json.loads(row['placed'] or '{}')
+        for kind, item in items.items():
+            src = self.choices().get(item['source'])
+            if src is None or sha256_file(src) != item['digest']:
+                src = Path(old.get(kind, ''))
+            if not src.is_file():
+                raise ValueError('Neither the original nor the filed copy can be found. Nothing was changed.')
+            dest.mkdir(exist_ok=True)
+            out = free_name(dest, item['name'], item['digest'])
+            publish_copy(src, out, item['digest'])
+            placed[kind] = str(out)
+        info = json.loads(row['info'])
+        info['also_in'] = [*info.get('also_in', []), row['folder']]
+        with self.db:
+            self.db.execute('UPDATE jobs SET project=?,folder=?,placed=?,info=? WHERE id=?',
+                            (code, str(dest), json.dumps(placed), json.dumps(info), row['id']))
+        return row['recording']
 
     def register(self, paths, items):
         from rcc.storage import Store

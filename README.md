@@ -83,6 +83,10 @@ The model and effort are set under `[claude]` (Claude Opus 5.5 at medium effort 
 
 If a request is declined by Claude's safety checks, the API retries it once on a fallback model in the same call; if it is still declined, the recording is marked declined and tried again only with `--retry-failed`. Network and overload errors are retried on the next run, up to 3 times. A wrong or missing API key, or an empty credit balance, stops the run without marking any file.
 
+## The recording inbox
+
+To bring in, check and file exports from a page on this computer, with no AI calls, see [LOCAL-INTAKE.md](LOCAL-INTAKE.md).
+
 ## Tests
 
 ```

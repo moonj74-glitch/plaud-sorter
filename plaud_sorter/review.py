@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from .intake import AUDIO, Intake
+from .intake import AUDIO, Intake, plain
 from .sorter import Settings, _norm
 from .util import load_toml, load_books
 
@@ -18,7 +18,11 @@ background:white;margin:18px 0;overflow-wrap:anywhere}article form{padding:0}sel
 display:block;width:100%;font:inherit;border:1px solid #80989a;border-radius:8px;padding:11px;
 margin:5px 0 14px;background:white;color:inherit}button{color:white;background:#086354;font-weight:600}
 :focus-visible{outline:3px solid #ca6100;outline-offset:3px}b{color:#096252}.error{color:#812c1e}
-.status{border-left:5px solid #087560;padding:12px;background:#fff}summary{cursor:pointer;padding:8px 0}
+.status{border-left:5px solid #087560;padding:12px;background:#fff}summary{cursor:pointer;padding:12px 0;min-height:44px}
+select,input,button{min-height:48px}.quiet{background:white;color:#0b4f45;border-color:#0b6f5e}.tally{display:flex;flex-wrap:wrap;gap:8px;padding:0;list-style:none}
+.tally li{background:white;border-radius:10px;padding:8px 14px}.tally b{font-size:22px;margin-right:6px}.why{color:#3d5662;font-size:15px}
+@media (prefers-color-scheme:dark){body{background:#101b1e;color:#e6efee}article,form,.status,.tally li,select,input{background:#18272b;color:#e6efee}
+small,.why{color:#a9bdc2}b{color:#7fd6bd}.error{color:#ffb3a3}.quiet{background:#18272b;color:#9fe3cf}a{color:#9fe3cf}article form{background:none}}
 """
 
 
@@ -48,51 +52,103 @@ def intake_catalog(s: Settings, books: list[dict]) -> list[dict]:
     return out
 
 
-def page(queue, message=''):
+STATES = {'review': 'Needs your choice', 'retry': 'Did not finish', 'copying': 'Interrupted', 'filed': 'Filed', 'left': 'Left unfiled'}
+SHOWN_DONE = 30
+
+
+def why(info):
+    """The reasons for a suggestion, in plain words."""
+    past = info.get('earlier')
+    if past:
+        yield (f'The sorter read this transcript before and chose {past["code"]} ({past["confidence"]:.0%} sure).'
+               + (f' {past["reason"]}' if past['reason'] else ''))
+        if past['dest']:
+            yield f'The sorter already copied the transcript to {past["dest"]}.'
+    for code, terms in info['evidence'].items():
+        yield f'{code}: the file mentions {", ".join(terms)}.'
+
+
+def picker(queue, row, chosen, label, action):
+    out = [f'<form method="post"><input type="hidden" name="id" value="{row["id"]}"><label>Project<select name="code" required><option value="">Choose a project</option>']
+    for code, project in sorted(queue.catalog.items(), key=lambda x: x[1]['title'].casefold()):
+        folder = project.get('folder')
+        flags = ' disabled' if not folder else ' selected' if code == chosen else ''
+        out.append(f'<option value="{esc(code)}"{flags}>{esc(project["title"])} · {esc(code)}{"" if folder else " (no folder set)"}</option>')
+    out.append(f'</select></label><button name="action" value="{action}">{esc(label)}</button></form>')
+    return ''.join(out)
+
+
+def one(queue, row, action, label):
+    return (f'<form method="post"><input type="hidden" name="id" value="{row["id"]}">'
+            f'<button class="quiet" name="action" value="{action}">{esc(label)}</button></form>')
+
+
+def card(queue, row):
+    info, items = json.loads(row['info']), json.loads(row['items'])
+    title = info['title'] or Path(next(iter(items.values()))['name']).stem
+    out = [f'<article><b>{STATES[row["state"]]}</b><h3>{esc(title)}</h3>']
+    out += [f'<div>{"Recording" if k == "audio" else "Transcript"}: {esc(x["name"])}</div>' for k, x in items.items()]
+    if row['error']:
+        out.append(f'<p role="alert" class="error">{esc(row["error"])}</p>')
+    if row['state'] == 'filed':
+        out.append(f'<p>In {esc(queue.catalog.get(row["project"], {}).get("title", row["project"]))}: {esc(row["folder"])}</p>')
+        for other in info.get('also_in', []):
+            out.append(f'<p class="why">Earlier copies are still in {esc(other)}. This program never deletes files.</p>')
+        out.append(f'<p class="why">{"Recording Command Center #" + str(row["recording"]) if row["recording"] else "Transcript only. No recording was added to the library."}</p>')
+        out.append('<details><summary>Wrong project?</summary>' + picker(queue, row, '', 'Copy it to this project instead', 'refile') + '</details>')
+    elif row['state'] == 'left':
+        out.append('<p>Nothing was copied.</p>' + one(queue, row, 'reopen', 'Bring it back'))
+    elif row['project']:
+        out.append(f'<p>Some copies are already in {esc(queue.catalog.get(row["project"], {}).get("title", row["project"]))}. Retrying finishes the rest and never makes a second copy.</p>')
+        out.append(f'<form method="post"><input type="hidden" name="id" value="{row["id"]}"><input type="hidden" name="code" value="{esc(row["project"])}"><button name="action" value="file">Finish filing</button></form>')
+    else:
+        found = info['proposal']
+        if found:
+            out.append(f'<p>{"Suggested" if info.get("clear") else "Possible, please check"}: <b>{esc(queue.catalog[found]["title"])}</b></p>')
+            if not queue.catalog[found].get('folder'):
+                out.append('<p class="error">That project has no folder set yet, so it cannot be filed there.</p>')
+        else:
+            out.append('<p>' + ('More than one project fits. Please choose.' if info['evidence'] or info.get('earlier') else 'No project was mentioned. Please choose, or leave it unfiled.') + '</p>')
+        out += [f'<p class="why">{esc(w)}</p>' for w in why(info)]
+        out.append(picker(queue, row, found, 'File here', 'file') + one(queue, row, 'leave', 'Leave it unfiled'))
+    return ''.join(out) + '</article>'
+
+
+def page(queue, message='', problems=()):
     choices = queue.choices()
     rows = queue.rows()
+    by = {k: [r for r in rows if r['state'] == k] for k in STATES}
+    unfinished = by['retry'] + by['copying']
+    clear = sum(1 for r in by['review'] if (i := json.loads(r['info'])).get('clear') and queue.catalog.get(i['proposal'], {}).get('folder'))
     def options(audio):
-        return ''.join(f'<option value="{esc(key)}">{esc(key)}</option>' for key, src in choices.items()
+        return ''.join(f'<option value="{esc(key)}">{esc(key.split("/", 1)[1])}</option>' for key, src in choices.items()
                        if (src.suffix.lower() in AUDIO) == audio)
-    result = ['<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
-              '<title>Recording inbox</title><style>', STYLE, '</style><main><small>PLAUD SORTER &nbsp; / &nbsp; LOCAL REVIEW</small>',
-              '<h1>Recording inbox</h1><p>Choose a recording, a transcript or both. Originals stay in the export folder.</p>',
-              f'<p role="status" class="status">{esc(message)}</p>' if message else '',
-              '<form method="post"><label>Recording<select name="audio"><option value="">No recording</option>',
-              options(True), '</select></label><label>Transcript<select name="text"><option value="">No transcript</option>',
-              options(False), '</select></label><label>Title (optional)<input maxlength="200" name="title"></label>',
-              '<button name="action" value="review">Check files and suggest a project</button>',
-              '<a href="/">Refresh exports</a></form>',
-              f'<h2>Review queue · {sum(r["state"]!="filed" for r in rows)} open</h2>']
-    if not rows:
-        result.append('<p>Nothing to review yet.</p>')
-    for row in rows:
-        info, items = json.loads(row['info']), json.loads(row['items'])
-        title = info['title'] or next(iter(items.values()))['name']
-        status = {'filed':'Filed', 'review':'Needs review', 'copying':'Interrupted · resume', 'retry':'Retry needed'}[row['state']]
-        result.append(f'<article><b>{status}</b><h3>{esc(title)}</h3>')
-        result.extend(f'<div>{esc(x["name"])} · {x["size"]:,} bytes</div>' for x in items.values())
-        if row['error']:
-            result.append(f'<p role="alert" class="error">{esc(row["error"])}</p>')
-        if row['state'] == 'filed':
-            result.append(f'<p>{esc(row["project"])} · {esc(row["folder"])}</p>')
-            result.append(f'RCC #{row["recording"]}' if row['recording'] else 'Transcript only · no audio record created')
-        else:
-            suggestion = info['proposal'] or ('Multiple possible projects' if info['evidence'] else 'No clear match')
-            result.append(f'<p>Suggested project · <b>{esc(suggestion)}</b></p>')
-            for code, terms in info['evidence'].items():
-                result.append(f'<div>{esc(code)} — {esc(", ".join(terms))}</div>')
-            result.append(f'<form method="post"><input type="hidden" name="id" value="{row["id"]}"><label>Confirm destination<select name="code" required><option value="">Choose a project</option>')
-            for code, project in queue.catalog.items():
-                if row['project'] and row['project'] != code:
-                    continue
-                folder = project.get('folder')
-                flags = ' disabled' if not folder else ' selected' if code == (row['project'] or info['proposal']) else ''
-                result.append(f'<option value="{esc(code)}"{flags}>{esc(code)} · {esc(project["title"])} · {esc(str(folder or "set one unique folder in the catalog"))}</option>')
-            label = 'Retry verified copies' if row['project'] else 'Confirm and file copies'
-            result.append(f'</select></label><button name="action" value="file">{label}</button></form>')
-        result.append('</article>')
-    return ''.join(result) + '</main></html>'
+    out = ['<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
+           '<title>Recording inbox</title><style>', STYLE, '</style></head><body><main><small>PLAUD SORTER &nbsp; / &nbsp; ON THIS COMPUTER ONLY</small>',
+           '<h1>Recording inbox</h1><p>Your exports stay where they are. This makes checked copies in your project folders.</p>',
+           f'<p role="status" class="status">{esc(message)}</p>' if message else '']
+    if problems:
+        out.append('<article role="alert"><h3>These need a look</h3>' + ''.join(f'<p class="error">{esc(n)}: {esc(t)}</p>' for n, t in problems) + '</article>')
+    if not any(root.is_dir() for root in queue.settings.inbox):
+        out.append('<p role="alert" class="error">The export folder was not found: ' + esc(', '.join(map(str, queue.settings.inbox))) + '</p>')
+    out.append('<ul class="tally">' + ''.join(f'<li><b>{n}</b>{t}</li>' for n, t in
+               [(len(by['review']), 'need a choice'), (len(unfinished), 'did not finish'), (len(by['filed']), 'filed'), (len(by['left']), 'left unfiled')]) + '</ul>')
+    out.append(f'<form method="post"><button name="action" value="import">Bring in all new exports</button><span class="why">{len(choices)} files in the export folder. A recording and transcript with the same name stay together.</span></form>')
+    if clear:
+        out.append(f'<form method="post"><button name="action" value="clear">File the {clear} clear {"match" if clear == 1 else "matches"}</button><span class="why">Only items marked Suggested. Everything else waits for you.</span></form>')
+    for heading, group in [('Did not finish', unfinished), ('Needs your choice', by['review'])]:
+        if group:
+            out.append(f'<h2>{heading} · {len(group)}</h2>' + ''.join(card(queue, r) for r in group))
+    if not unfinished and not by['review']:
+        out.append('<p>Nothing is waiting for you.</p>')
+    out.append('<details><summary>Pair two files by hand</summary><form method="post"><label>Recording<select name="audio"><option value="">No recording</option>'
+               + options(True) + '</select></label><label>Transcript<select name="text"><option value="">No transcript</option>' + options(False)
+               + '</select></label><label>Title (optional)<input maxlength="200" name="title"></label><button name="action" value="review">Check these files</button></form></details>')
+    done = by['filed'] + by['left']
+    if done:
+        out.append(f'<details><summary>Finished · {len(done)}</summary>' + ''.join(card(queue, r) for r in done[:SHOWN_DONE])
+                   + (f'<p>Showing the latest {SHOWN_DONE}.</p>' if len(done) > SHOWN_DONE else '') + '</details>')
+    return ''.join(out) + '</main></body></html>'
 
 
 def serve(queue, port=0):
@@ -113,25 +169,41 @@ def serve(queue, port=0):
             if post and (self.headers.get('Origin') != 'http://' + host or
                          self.headers.get_content_type() != 'application/x-www-form-urlencoded'):
                 return self.send_error(403)
-            message = ''
+            message, problems = '', []
             if post:
                 try:
                     length = int(self.headers.get('Content-Length', 0))
                     if not 0 < length <= 8192:
                         return self.send_error(413)
                     data = parse_qs(self.rfile.read(length).decode(), max_num_fields=8)
-                    if data.get('action') == ['review']:
+                    action = data.get('action', [''])[0]
+                    if action == 'import':
+                        got = queue.import_all()
+                        problems = got['problems']
+                        message = (f'{got["new"]} new. {got["known"]} already here, so not repeated.'
+                                   if got['new'] or got['known'] else 'No recordings or transcripts were found.')
+                    elif action == 'clear':
+                        done, problems = queue.route_clear()
+                        message = f'{done} filed. Every copy was checked.'
+                    elif action == 'refile':
+                        queue.route(data['id'][0], data['code'][0], refile=True)
+                        message = 'Copied to the project you chose. The earlier copies were left alone.'
+                    elif action == 'leave':
+                        message = 'Left unfiled. You can bring it back under Finished.' if queue.leave(data['id'][0]) else 'That item has changed. Look again below.'
+                    elif action == 'reopen':
+                        message = 'It is back in your list.' if queue.reopen(data['id'][0]) else 'That item has changed. Look again below.'
+                    elif action == 'review':
                         _, fresh = queue.stage(data.get('audio', []) + data.get('text', []),
                                                {'title': data.get('title', [''])[0]})
                         message = 'Ready to review.' if fresh else 'Already in your queue. No duplicate created.'
-                    elif data.get('action') == ['file']:
+                    elif action == 'file':
                         queue.route(data['id'][0], data['code'][0])
                         message = 'Copies verified and filed.'
                     else:
                         return self.send_error(400)
                 except Exception as exc:
-                    message = 'Could not finish. ' + str(exc)
-            body = page(queue, message).encode()
+                    message = 'Could not finish. ' + (plain(exc) if not isinstance(exc, KeyError) else 'Choose a project first.')
+            body = page(queue, message, problems).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')

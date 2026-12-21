@@ -41,7 +41,7 @@ def test_end_to_end(inbox):
         assert db.segments(rid)[0]['text'].encode()==original[pair[1]]
         assert Path(db.get(rid)['path']).read_bytes()==original[pair[0]]
     assert original=={k:p.read_bytes() for k,p in inbox.choices().items()}
-    assert 'RCC #' in page(inbox)
+    assert 'Recording Command Center #1' in page(inbox)
 
 def test_no_match_and_ambiguous(inbox):
     j,_=inbox.stage(pair[:1])
@@ -74,7 +74,7 @@ def test_interrupted_copy(inbox,monkeypatch):
         orig(a,b)
     monkeypatch.setattr(os,'link',fail)
     with pytest.raises(OSError):inbox.route(j,'BLUE')
-    assert 'disk full' in page(inbox) and not inbox.database.exists()
+    assert 'The disk is full' in page(inbox) and not inbox.database.exists()
     monkeypatch.setattr(os,'link',orig)
     assert inbox.route(j,'BLUE')==1
 

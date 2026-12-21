@@ -1,18 +1,35 @@
-# Local recording inbox
+# Recording inbox
 
-This opt-in screen uses the Sorter configuration and project catalog. It reads selected local exports. It never contacts a provider. The original scheduled sorter is separate. Leave that process off for this profile.
+A small page on this computer for bringing in Plaud exports, checking which project each belongs to, and copying them there. It uses no internet, no AI service and no credits. It can only be opened on this computer.
 
-Use Python 3.11 or newer with the Sorter requirements and the Recording Command Center source at 81f4b46 and its dependencies on PYTHONPATH. Point a test copy of config.example.toml to your disposable inbox, review folder, state folder, and catalog. Give each code one unique folder. Run from the Sorter root.
+It never moves, renames, changes or deletes anything. Your exports stay where they are, and a file that is already in a project folder is never replaced. A different file with the same name becomes `name (copy 2)`.
 
-    python -m plaud_sorter.review --config test-config.toml --db test-profile/import.sqlite
+## Start it
 
-Create the test-profile directory first. Open the printed loopback address on this computer. Close with Ctrl+C. Use a private, separate database and state folder for each profile. Do not point at a working library or restart a running portal.
+You need Python 3.11 or newer, this program's requirements, and Recording Command Center (tested with `81f4b46`) on `PYTHONPATH`. From this folder:
 
-1. Select one recording, one transcript, or a pair. Check both filenames and the suggested project. Matching uses the literal project code, title and aliases found locally. Similar names, missing folders and multiple matches need review. The tool cannot establish that two selected files describe the same event.
-2. Confirm the destination. A verified copy goes to the configured project subfolder. Publication requires a local volume supporting hard links within that folder. An unsupported filesystem leaves a retry item. Original exports remain untouched.
-3. Audio is registered by hash in RCC. A paired transcript becomes a single untimed search segment. Document formatting stays in the copied original. A transcript without audio remains a project file. Conflicting text is never substituted for existing segments.
-4. If a lock, interrupted transfer or permission prevents completion, correct the cause and retry the same destination. Any differing destination or existing content needs manual reconciliation. A new selection with identical content reopens its existing queue item.
+    python -m plaud_sorter.review --config config.toml --db path\to\library.sqlite
 
-Audio limit 256 MiB. Transcript limit 16 MiB. Keep the private SQLite queue and exports local. This tool does not download cloud recordings or transcribe audio.
+Open the address it prints. Press Ctrl+C to stop it.
 
-Run python -m pytest -q with RCC available. A skipped integration file means RCC was absent and the intake remains unverified.
+`--db` is a Recording Command Center library. Use a new, separate file until Jason approves using the real one. If the library is open elsewhere, filing waits as "Did not finish" and can be retried.
+
+## What each part does
+
+- **Bring in all new exports** reads the export folder and its subfolders. A recording and a transcript with the same name in the same folder stay together. Pressing it again never adds anything twice. Files it cannot read are listed with the reason.
+- **File the clear matches** files only items marked *Suggested*: the project is named in the file, or the scheduled sorter was already sure of it, and nothing disagrees.
+- **Needs your choice** shows the suggestion and the reason for it. Choose a project, or leave it unfiled. An unfiled item can be brought back.
+- **Did not finish** keeps anything that was interrupted. Finishing it reuses copies already made.
+- **Wrong project?** makes checked copies in the right project. The first copies stay, because this program never deletes; the page says where they are.
+
+## How suggestions are made
+
+It looks for the project's code, title or other names from `books.toml`. It also reads the scheduled sorter's own record of the same transcript, so a recording that was already sorted does not need another paid call. If the two disagree, or more than one project fits, it waits for a person. It cannot tell whether two files with the same name are truly the same event.
+
+Audio is added to the library once, by its contents. A paired transcript becomes one untimed, searchable passage; an existing transcript is never replaced. A transcript with no recording is copied to the project only.
+
+Limits: 256 MB per recording, 16 MB per transcript, 5,000 files listed.
+
+## Tests
+
+`python -m pytest -q` with Recording Command Center on `PYTHONPATH`. If the inbox tests say "skipped", it was not found and the inbox has not been tested.
