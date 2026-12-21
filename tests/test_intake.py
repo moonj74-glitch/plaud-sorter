@@ -65,18 +65,33 @@ def test_partial_and_reopen(inbox):
         assert len(list(Path(again.rows()[0]['folder']).iterdir()))==2
     finally:again.db.close()
 
-def test_interrupted_copy(inbox,monkeypatch):
+@pytest.mark.parametrize('no_links',[False,True],ids=['this computer','Windows without hard links'])
+def test_interrupted_copy(inbox,monkeypatch,no_links):
+    """A copy gets its name by a hard link, or on Windows by a rename when links are refused. The disk fills either way."""
+    import errno
     import os
-    orig=os.link
+    import plaud_sorter.intake as m
     j,_=inbox.stage(pair)
-    def fail(a,b):
-        if b.suffix=='.txt':raise OSError('disk full')
-        orig(a,b)
-    monkeypatch.setattr(os,'link',fail)
+    before={k:p.read_bytes() for k,p in inbox.choices().items()}
+    class Files:
+        full=True
+        name='nt' if no_links else os.name
+        def __getattr__(self,key):return getattr(os,key)
+        def give(self,how,a,b):
+            if self.full and b.suffix=='.txt':raise OSError(errno.ENOSPC,'No space left on device')
+            how(a,b)
+        def link(self,a,b):
+            if no_links:raise PermissionError(errno.EACCES,'Access is denied')
+            self.give(os.link,a,b)
+        def rename(self,a,b):self.give(os.rename,a,b)
+    files=Files()
+    monkeypatch.setattr(m,'os',files)
     with pytest.raises(OSError):inbox.route(j,'BLUE')
     assert 'The disk is full' in page(inbox) and not inbox.database.exists()
-    monkeypatch.setattr(os,'link',orig)
+    files.full=False
     assert inbox.route(j,'BLUE')==1
+    assert len(list(Path(inbox.rows()[0]['folder']).iterdir()))==2
+    assert before=={k:p.read_bytes() for k,p in inbox.choices().items()}
 
 def test_invalid_and_changed(inbox):
     with pytest.raises(ValueError):inbox.stage(pair,{'sha256':'incorrect'})
