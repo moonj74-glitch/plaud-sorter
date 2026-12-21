@@ -236,3 +236,28 @@ def test_equal_length_replacement_with_preserved_modified_time(desk):
     assert q.import_all()['known'] == 1
     assert len(q.rows()) == 2
     assert source.read_bytes() == b'Blue Garden B'
+
+
+@pytest.mark.parametrize('windows', [True, False])
+def test_pairs_names_the_way_this_computer_does(desk, monkeypatch, windows):
+    """GPT's Windows run of 41054ce: "Café Song.WAV" and "CAFÉ SONG.TXT" became two items."""
+    import plaud_sorter.intake as m
+    monkeypatch.setattr(m.os.path, 'normcase', (lambda s: str(s).lower()) if windows else (lambda s: str(s)))
+    q, root = desk
+    tone(root / 'inbox' / 'Caf\u00e9 Song.WAV')
+    (root / 'inbox' / 'CAFE\u0301 SONG.TXT').write_text('The Blue Garden')
+    assert q.import_all()['new'] == (1 if windows else 2)
+    tone(root / 'inbox' / 'one' / 'e\u0301.wav', 3)
+    (root / 'inbox' / 'one' / '\u00e9.txt').write_text('Oak Forest')
+    assert q.import_all()['new'] == 1
+
+
+def test_two_recordings_that_differ_only_in_capitals_wait_for_a_person(desk, monkeypatch):
+    import plaud_sorter.intake as m
+    monkeypatch.setattr(m.os.path, 'normcase', lambda s: str(s).lower())
+    q, root = desk
+    tone(root / 'inbox' / 'Walk.wav', 1)
+    tone(root / 'inbox' / 'walk.m4a.wav', 2)
+    tone(root / 'inbox' / 'WALK.flac', 3)
+    r = q.import_all()
+    assert r['new'] == 1 and [n for n, _ in r['problems']] == ['WALK']

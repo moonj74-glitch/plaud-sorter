@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import unicodedata
 from contextlib import closing
 from pathlib import Path
 
@@ -41,6 +42,12 @@ def suggest(text, books):
         if evidence:
             hits[code] = list(dict.fromkeys(evidence))
     return {'proposal': next(iter(hits)) if len(hits) == 1 else None, 'evidence': hits}
+
+
+def pair_key(token):
+    """What a recording and its transcript have in common. Windows treats "Walk" and "WALK" as one name, so they pair
+    there. An accent can be stored in two ways, and both are the same name everywhere."""
+    return unicodedata.normalize('NFC', os.path.normcase(unicodedata.normalize('NFC', str(Path(token).with_suffix('')))))
 
 
 def publish_copy(src, dest, digest):
@@ -154,7 +161,7 @@ class Intake:
         files = self.choices()
         groups = {}
         for token, f in files.items():
-            groups.setdefault(str(Path(token).with_suffix('')), []).append(token)
+            groups.setdefault(pair_key(token), []).append(token)
         report = {'new': 0, 'known': 0, 'problems': []}
         for tokens in groups.values():
             audio = [t for t in tokens if files[t].suffix.lower() in AUDIO]
