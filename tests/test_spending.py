@@ -284,3 +284,43 @@ def test_an_empty_balance_partway_still_lists_what_was_sorted(box):
 
     assert box.run(FakeClient(ans(conf=0.3), BadRequestError("Your credit balance is too low"))) == 3
     assert len(box.rows()) == 1 and len(box.spent()) == 1
+
+
+def _processed_locked_once(monkeypatch):
+    """processed.json stays locked longer than the few seconds the program waits (a long sync)."""
+    real = util.os.replace
+
+    def replace(a, b):
+        if str(b).endswith("processed.json"):
+            raise PermissionError(13, "open in another program", str(b))
+        real(a, b)
+    monkeypatch.setattr(util.os, "replace", replace)
+
+
+@pytest.mark.parametrize("answer", [ans(), ans(conf=0.3), "REFUSE"], ids=["filed", "review", "declined"])
+def test_a_paid_answer_is_not_paid_again_when_the_record_could_not_be_saved(box, monkeypatch, answer):
+    box.add()
+    with monkeypatch.context() as m:
+        _processed_locked_once(m)
+        first = FakeClient(answer)
+        assert box.run(first) != 0, "the run stops when processed.json cannot be saved"
+        assert len(first.calls) == 1 and len(box.spent()) == 1
+    assert list((box.review / "_state" / "answers").glob("*.json")), "the paid answer is kept"
+    again = FakeClient(ans())
+    assert box.run(again) == 0
+    assert again.calls == [], "the kept answer is used, not paid for again"
+    assert len(box.spent()) == 1
+    assert not list((box.review / "_state" / "answers").glob("*.json"))
+    assert box.run(FakeClient(ans())) == 0 and len(box.spent()) == 1
+    if answer == ans():
+        assert (box.book / "Plaud Recordings" / "a.txt").read_text() == WORDS
+
+
+def test_a_dry_run_leaves_a_kept_answer_alone(box, monkeypatch):
+    box.add()
+    with monkeypatch.context() as m:
+        _processed_locked_once(m)
+        box.run(FakeClient(ans()))
+    dry = FakeClient(ans())
+    assert box.run(dry, "--dry-run") == 0
+    assert dry.calls == [] and list((box.review / "_state" / "answers").glob("*.json"))

@@ -17,6 +17,7 @@ import re
 import shutil
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from .ai import call_json, cost_nothing, is_fatal
 from .budget import Budget, CapReached, PriceUnknown, attempts, cost_of_usage, estimate_cost, price_for
@@ -221,6 +222,50 @@ def find_recordings(s: Settings) -> list[Path]:
     return out
 
 
+# A paid answer is kept in the state folder before its cost is logged and before processed.json
+# is saved. If that file can't be saved (open in a sync program, a full disk) or the run stops,
+# the next run uses the kept answer instead of paying for the same recording again. It belongs to
+# one recording's exact content and is removed once processed.json has the outcome.
+def _answer_path(s: Settings, digest: str) -> Path:
+    return s.state / "answers" / f"{digest}.json"
+
+
+def _keep_answer(s: Settings, digest: str, key: str, res) -> Path | None:
+    path = _answer_path(s, digest)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(path, {"sha256": digest, "source": key, "model": res.model,
+                                 "stop_reason": res.stop_reason, "note": res.note, "data": res.data})
+        return path
+    except OSError as e:
+        log.error("could not keep the paid answer for %s: %s", key, e)
+        return None
+
+
+def _kept_answer(s: Settings, digest: str):
+    path = _answer_path(s, digest)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        log.error("could not read the kept answer %s: %s", path, e)
+        return None
+    if data.get("sha256") != digest:
+        return None
+    return SimpleNamespace(model=data.get("model", ""), stop_reason=data.get("stop_reason", ""),
+                           note=data.get("note", ""), data=data.get("data"), usage=None)
+
+
+def _drop_answer(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as e:
+        log.warning("could not remove the used answer %s: %s", path, e)
+
+
 def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         retry_failed: bool = False) -> dict:
     books = resolve_books(s, books)
@@ -229,7 +274,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
     state_path = s.state / "processed.json"
     state = load_state(state_path)
     counts = {"seen": 0, "filed": 0, "to_review": 0, "unchanged": 0, "failed": 0,
-              "would_sort": 0, "estimated_usd": 0.0, "spent_usd": 0.0, "stopped_by_cap": ""}
+              "would_sort": 0, "estimated_usd": 0.0, "spent_usd": 0.0, "stopped_by_cap": "", "recovered": 0}
     budget = Budget(s.state / "usage.jsonl", s.monthly_cap, s.run_cap)
     try:
         for m in attempts(s.model, s.use_fallbacks):
@@ -280,48 +325,60 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                   + f"\n<recording>\n{body}\n</recording>")
         tries = prev.get("attempts", 1) if prev and prev["status"] == "error" else 0
         est = estimate_cost(s.model, system + prompt + json.dumps(sch), use_fallbacks=s.use_fallbacks)
-        if dry_run:
-            counts["would_sort"] += 1
-            counts["estimated_usd"] += est
-            log.info("would sort %s (at most $%.3f)", fp, est)
-            continue
-        if s.max_files and done >= s.max_files:
-            counts["stopped_by_cap"] = f"max_files_per_run ({s.max_files}) reached"
-            break
-        try:
-            budget.begin(est, program=PROGRAM, item=key, model=s.model)
-        except CapReached as e:
-            counts["stopped_by_cap"] = str(e)
-            log.info("stopping: %s", e)
-            break
-        try:
-            res = call_json(client, model=s.model, effort=s.effort, system=system, user_text=prompt,
-                            schema=sch, use_fallbacks=s.use_fallbacks)
-        except Exception as e:
-            if cost_nothing(e):
-                budget.cancel()
-            else:
-                counts["spent_usd"] += budget.assume_spent(type(e).__name__)
-            if is_fatal(e):
-                if done:
-                    queue_reviews(s, state)
-                    atomic_write_json(state_path, state)
-                raise
-            log.error("API call failed for %s: %s", fp, e)
-            state["files"][digest] = {"source": key, "status": "error", "attempts": tries + 1,
-                                      "note": f"{type(e).__name__}: {e}"}
-            counts["failed"] += 1
-            atomic_write_json(state_path, state)
-            continue
-        try:
-            cost = cost_of_usage(res.model, res.usage)
-            budget.record(program=PROGRAM, item=key, model=res.model, usage=res.usage, cost=cost, note=res.note)
-        except PriceUnknown as e:
-            cost = budget.assume_spent(f"answered by {res.model}, which has no listed price")
-            log.error("%s", e)
-            counts["stopped_by_cap"] = f"a call was answered by {res.model}, which has no listed price"
+        kept = _kept_answer(s, digest)
+        if kept is not None:
+            # Paid for by an earlier run that could not finish recording it: use that answer, no new call.
+            if dry_run:
+                log.info("would sort %s from the answer already paid for (no new charge)", fp)
+                continue
+            res, cost, answer = kept, 0.0, _answer_path(s, digest)
+            counts["recovered"] += 1
+            log.info("using the answer already paid for: %s (no new charge)", fp)
+        else:
+            if dry_run:
+                counts["would_sort"] += 1
+                counts["estimated_usd"] += est
+                log.info("would sort %s (at most $%.3f)", fp, est)
+                continue
+            if s.max_files and done >= s.max_files:
+                counts["stopped_by_cap"] = f"max_files_per_run ({s.max_files}) reached"
+                break
+            try:
+                budget.begin(est, program=PROGRAM, item=key, model=s.model)
+            except CapReached as e:
+                counts["stopped_by_cap"] = str(e)
+                log.info("stopping: %s", e)
+                break
+            try:
+                res = call_json(client, model=s.model, effort=s.effort, system=system, user_text=prompt,
+                                schema=sch, use_fallbacks=s.use_fallbacks)
+            except Exception as e:
+                if cost_nothing(e):
+                    budget.cancel()
+                else:
+                    counts["spent_usd"] += budget.assume_spent(type(e).__name__)
+                if is_fatal(e):
+                    if done:
+                        queue_reviews(s, state)
+                        atomic_write_json(state_path, state)
+                    raise
+                log.error("API call failed for %s: %s", fp, e)
+                state["files"][digest] = {"source": key, "status": "error", "attempts": tries + 1,
+                                          "note": f"{type(e).__name__}: {e}"}
+                counts["failed"] += 1
+                atomic_write_json(state_path, state)
+                continue
+            answer = _keep_answer(s, digest, key, res)
+            try:
+                cost = cost_of_usage(res.model, res.usage)
+                budget.record(program=PROGRAM, item=key, model=res.model, usage=res.usage, cost=cost, note=res.note)
+            except PriceUnknown as e:
+                cost = budget.assume_spent(f"answered by {res.model}, which has no listed price")
+                log.error("%s", e)
+                counts["stopped_by_cap"] = f"a call was answered by {res.model}, which has no listed price"
         counts["spent_usd"] += cost
-        done += 1
+        if kept is None:
+            done += 1
         if res.data is None:
             status = "declined" if res.stop_reason == "refusal" else "error"
             state["files"][digest] = {"source": key, "status": status, "note": res.note}
@@ -329,6 +386,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                 state["files"][digest]["attempts"] = tries + 1
             counts["failed"] += 1
             atomic_write_json(state_path, state)
+            _drop_answer(answer)
             if counts["stopped_by_cap"]:
                 break
             continue
@@ -369,6 +427,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             counts["filed"] += 1
             log.info("filed %s -> %s (%s)", fp.name, dest, what)
         atomic_write_json(state_path, state)  # after every file, so a paid answer is never lost
+        _drop_answer(answer)  # the record has it now
         if counts["stopped_by_cap"]:
             break
 
