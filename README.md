@@ -17,10 +17,10 @@ It runs in the background on the Claude API, using your monthly API credits. It 
 
 ## Set up (once)
 
-You need Python 3.11 or newer.
+You need Python 3.11 or newer. Type these in Command Prompt; `%USERPROFILE%` is your own user folder.
 
 ```
-cd C:\Tools
+cd %USERPROFILE%\api-programs
 git clone https://github.com/moonj74-glitch/plaud-sorter.git
 cd plaud-sorter
 py -m pip install .
@@ -70,7 +70,7 @@ Open `review_queue.csv` in Excel. For each recording you want filed, type the bo
 `pythonw.exe` runs Python with no window. This creates a task that runs every hour:
 
 ```
-schtasks /Create /TN "Plaud Sorter" /SC HOURLY /TR "\"%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe\" -m plaud_sorter --config \"C:\Tools\plaud-sorter\config.toml\""
+schtasks /Create /TN "Plaud Sorter" /SC HOURLY /TR "\"%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe\" -m plaud_sorter --config \"%USERPROFILE%\api-programs\plaud-sorter\config.toml\""
 ```
 
 Change the `pythonw.exe` path to match your Python (`where pythonw` shows it). Two runs never overlap, however long one takes. (`run.lock` stays in the state folder; that is normal.)
