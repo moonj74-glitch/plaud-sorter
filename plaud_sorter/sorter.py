@@ -137,7 +137,9 @@ def load_state(path: Path) -> dict:
 
 
 REVIEW_COLS = ["source", "suggested_code", "confidence", "second_choice", "short_title",
-               "reason", "evidence", "why_in_review", "approved_code", "done"]
+               "reason", "evidence", "why_in_review", "approved_code", "done", "sha256"]
+# sha256 (last, so the columns Jason works in stay where they were): which contents a row is about. A recording
+# exported again under the same name is a different recording and gets its own row (PS-2, Round 5).
 
 
 def read_review(path: Path) -> list[dict]:
@@ -175,17 +177,29 @@ def write_review(s: Settings, rows: list[dict]) -> None:
 def queue_reviews(s: Settings, state: dict) -> None:
     """Put recordings Claude wasn't sure about on the review list. The list is read again each time, so codes typed
     into it during a run are kept. If it is open in Excel, the rows wait in the state file for the next save."""
-    waiting = [e for e in state["files"].values() if e.get("listed") is False]
+    waiting = [(d, e) for d, e in state["files"].items() if e.get("listed") is False]
     rows = read_review(s.review / "review_queue.csv")
-    on_it = {r["source"] for r in rows if not r.get("done")}
-    rows += [{**{c: e.get(c, "") for c in REVIEW_COLS}, "approved_code": "", "done": ""}
-             for e in waiting if e["source"] not in on_it]
+    # A row is the same row only for the same name AND the same contents. Rows from before the sha256 column match
+    # by name alone, as before, except when the file now holds other contents (PS-2: new contents, same name).
+    on_it = {(r["source"], r.get("sha256") or "") for r in rows if not r.get("done")}
+
+    def listed(d, e):
+        if (e["source"], d) in on_it:
+            return True
+        if (e["source"], "") in on_it:  # an older row with no sha256: same contents unless the file changed
+            try:
+                return sha256_file(Path(e["source"])) == d
+            except OSError:
+                return True
+        return False
+    rows += [{**{c: e.get(c, "") for c in REVIEW_COLS}, "approved_code": "", "done": "", "sha256": d}
+             for d, e in waiting if not listed(d, e)]
     try:
         write_review(s, rows)
     except PermissionError:
         log.warning("review_queue.csv is open in another program; %d recording(s) will be added to it later", len(waiting))
         return
-    for e in waiting:
+    for _, e in waiting:
         e.pop("listed")
 
 
@@ -483,6 +497,11 @@ def apply_review(s: Settings, books: list[dict]) -> dict:
             counts["problems"].append(f"{src.name}: recording no longer in the inbox")
             continue
         digest = sha256_file(src)
+        if r.get("sha256") and r["sha256"] != digest:  # PS-2: never file other contents under this row's decision
+            r["done"] = "not filed: a newer recording now has this name " + datetime.now().strftime("%Y-%m-%d")
+            counts["problems"].append(f"{src.name}: a newer recording has replaced the one this row was about, so nothing "
+                                      "was filed. The newer one has its own row.")
+            continue
         dest, what = safe_copy(src, Path(book["folder"]) / s.subfolder, digest)
         r["done"] = f"filed to {code} " + datetime.now().strftime("%Y-%m-%d")
         st = state["files"].setdefault(digest, {"source": str(src)})

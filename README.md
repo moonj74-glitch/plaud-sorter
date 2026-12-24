@@ -63,7 +63,7 @@ py -m plaud_sorter --config config.toml --usage          # this month's spend so
 
 ### Working through the review list
 
-Open `review_queue.csv` in Excel. For each recording you want filed, type the book code in the `approved_code` column (or `NONE` to leave it where it is). Save, then run `--apply-review`. Those rows are copied and marked done; blank rows stay on the list. If the list is open in Excel while the sorter runs, new recordings are added to it after you close it. A recording that couldn't be copied into its book folder is listed too, so it isn't paid for again.
+Open `review_queue.csv` in Excel. For each recording you want filed, type the book code in the `approved_code` column (or `NONE` to leave it where it is). Save, then run `--apply-review`. Those rows are copied and marked done; blank rows stay on the list. If the list is open in Excel while the sorter runs, new recordings are added to it after you close it. A recording that couldn't be copied into its book folder is listed too, so it isn't paid for again. The last column, `sha256`, says which recording a row is about: if you export a recording again under the same name, the new one gets its own row, and approving the old row never files the new recording.
 
 ## Run it in the background on a schedule
 

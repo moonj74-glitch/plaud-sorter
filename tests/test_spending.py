@@ -219,7 +219,12 @@ def test_a_recording_that_cannot_be_copied_waits_for_approval(box, monkeypatch):
     [row] = box.rows()
     assert row["suggested_code"] == "TEM" and "could not be copied" in row["why_in_review"]
     monkeypatch.setattr(sorter.shutil, "copy2", real)
-    box.queue.write_text(box.queue.read_text().replace(",,\n", ",TEM,\n").replace(",,\r\n", ",TEM,\r\n"))
+    rows = box.rows()  # v: approved by column name (the list now ends with sha256)
+    rows[0]["approved_code"] = "TEM"
+    with open(box.queue, "w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=sorter.REVIEW_COLS)
+        w.writeheader()
+        w.writerows(rows)
     box.run(None, "--apply-review")
     assert (box.book / "Plaud Recordings" / "a.txt").read_text() == WORDS
 
@@ -324,3 +329,48 @@ def test_a_dry_run_leaves_a_kept_answer_alone(box, monkeypatch):
     dry = FakeClient(ans())
     assert box.run(dry, "--dry-run") == 0
     assert dry.calls == [] and list((box.review / "_state" / "answers").glob("*.json"))
+
+
+# ---- PS-2, left over (Round 5 recheck by the Claude Code PC seat): new contents under the name of a row still waiting
+
+def test_new_contents_under_a_waiting_name_get_their_own_row(box):
+    box.add("a.txt", WORDS + "first take")
+    box.run(FakeClient(ans(conf=0.3)))
+    assert len(box.rows()) == 1
+    box.add("a.txt", WORDS + "exported again with other words")  # same name, the first row still waiting
+    box.run(FakeClient(ans(conf=0.3)))
+    rows = box.rows()
+    assert len(rows) == 2, "the new recording was counted as to review but got no row"
+    assert rows[0]["sha256"] != rows[1]["sha256"] and all(r["sha256"] for r in rows)
+
+
+def test_an_approval_never_files_contents_it_was_not_about(box, capsys):
+    box.add("a.txt", WORDS + "first take")
+    box.run(FakeClient(ans(conf=0.3)))
+    box.add("a.txt", WORDS + "exported again with other words")
+    box.run(FakeClient(ans(conf=0.3)))
+    rows = box.rows()
+    rows[0]["approved_code"] = "TEM"  # he approves the FIRST recording's row
+    with open(box.queue, "w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=sorter.REVIEW_COLS)
+        w.writeheader()
+        w.writerows(rows)
+    capsys.readouterr()
+    box.run(None, "--apply-review")
+    out = json.loads(capsys.readouterr().out)
+    assert out["filed"] == 0 and any("newer recording" in p for p in out["problems"])
+    assert not (box.book / "Plaud Recordings").exists() or not list((box.book / "Plaud Recordings").iterdir())
+    assert box.rows()[1]["done"] == "", "the newer recording's own row stays open"
+
+
+def test_a_list_from_before_the_sha256_column_is_still_matched_by_name(box):
+    box.add("a.txt", WORDS + "first take")
+    box.run(FakeClient(ans(conf=0.3)))
+    old_cols = [c for c in sorter.REVIEW_COLS if c != "sha256"]
+    rows = [{k: v for k, v in r.items() if k in old_cols} for r in box.rows()]
+    with open(box.queue, "w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=old_cols)
+        w.writeheader()
+        w.writerows(rows)
+    box.run(FakeClient(ans(conf=0.3)))  # nothing new: no second row for the same contents
+    assert len(box.rows()) == 1
