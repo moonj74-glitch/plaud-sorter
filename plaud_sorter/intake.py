@@ -145,6 +145,7 @@ class Intake:
 
     def choices(self):
         out = {}
+        self.more = False  # PS-7: True when the folder holds more than MAX_LISTED; the page says so
         for i, root in enumerate(self.settings.inbox):
             if not root.is_dir():
                 continue
@@ -154,9 +155,10 @@ class Intake:
                     f = Path(at) / name
                     if (f.suffix.lower() in AUDIO | TEXT and not name.startswith(('.', '~$'))
                             and f.is_file() and not f.is_symlink()):
-                        out[f'{i}/{f.relative_to(root).as_posix()}'] = f
                         if len(out) >= MAX_LISTED:
+                            self.more = True
                             return out
+                        out[f'{i}/{f.relative_to(root).as_posix()}'] = f
         return out
 
     def import_all(self):

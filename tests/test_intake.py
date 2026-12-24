@@ -195,3 +195,42 @@ def test_ps5_keep_both_is_refused_for_any_other_stop(inbox):
     finally:
         lock.release()
     assert not inbox.keep_both(j)
+
+
+def test_ps7_more_than_the_limit_is_said_on_the_page(inbox, monkeypatch):
+    import plaud_sorter.intake as m
+    monkeypatch.setattr(m, 'MAX_LISTED', 1)
+    assert len(inbox.choices()) == 1 and inbox.more
+    assert 'Only the first' in page(inbox)
+
+
+def test_ps8_an_idle_connection_does_not_freeze_the_page(inbox):
+    """The page server runs in one thread (the queue's database belongs to it). An idle connection must not hold
+    it: the next real request is answered within a few seconds. Before PS-8, it waited until the idle one closed."""
+    import socket, threading, time, urllib.request
+    from plaud_sorter.review import serve
+    srv = serve(inbox)
+    port = srv.server_address[1]
+    idle = socket.create_connection(('127.0.0.1', port))  # opens and says nothing
+    got = {}
+
+    def client():
+        start = time.time()
+        req = urllib.request.Request(f'http://127.0.0.1:{port}/')
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        got['status'] = opener.open(req, timeout=30).status
+        got['took'] = time.time() - start
+
+    def watchdog():  # without the repair the idle connection would hold the server for good
+        time.sleep(12)
+        idle.close()
+    c = threading.Thread(target=client, daemon=True)
+    threading.Thread(target=watchdog, daemon=True).start()
+    c.start()
+    try:
+        srv.handle_request()  # the idle connection
+        srv.handle_request()  # the real request
+        c.join(30)
+    finally:
+        srv.server_close()
+    assert got.get('status') == 200 and got['took'] < 10, got

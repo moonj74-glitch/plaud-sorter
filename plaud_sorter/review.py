@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from .intake import AUDIO, Intake, plain
+from .intake import AUDIO, MAX_LISTED, Intake, plain
 from .sorter import Settings, _norm
 from .util import load_toml, load_books
 
@@ -141,6 +141,9 @@ def page(queue, message='', problems=()):
            f'<p role="status" class="status">{esc(message)}</p>' if message else '']
     if problems:
         out.append('<article role="alert"><h3>These need a look</h3>' + ''.join(f'<p class="error">{esc(n)}: {esc(t)}</p>' for n, t in problems) + '</article>')
+    if getattr(queue, 'more', False):  # PS-7: never stop at the limit without saying so
+        out.append(f'<p role="alert" class="error">The export folder holds more than {MAX_LISTED:,} recordings and transcripts. '
+                   f'Only the first {MAX_LISTED:,} are shown and brought in. Move finished exports to another folder to see the rest.</p>')
     if not any(root.is_dir() for root in queue.settings.inbox):
         out.append('<p role="alert" class="error">The export folder was not found: ' + esc(', '.join(map(str, queue.settings.inbox))) + '</p>')
     out.append('<ul class="tally">' + ''.join(f'<li><b>{n}</b>{t}</li>' for n, t in
@@ -165,6 +168,8 @@ def page(queue, message='', problems=()):
 
 def serve(queue, port=0):
     class Handler(BaseHTTPRequestHandler):
+        timeout = 5  # PS-8 (Round 5): an idle connection used to freeze the page for everyone until it closed
+
         def log_message(self, *args):
             pass
 
