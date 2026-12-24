@@ -374,3 +374,17 @@ def test_a_list_from_before_the_sha256_column_is_still_matched_by_name(box):
         w.writerows(rows)
     box.run(FakeClient(ans(conf=0.3)))  # nothing new: no second row for the same contents
     assert len(box.rows()) == 1
+
+
+def test_ps3_an_approval_is_remembered_in_the_record(box, capsys):
+    box.add("a.txt", WORDS + "approve me")
+    box.run(FakeClient(ans(conf=0.3)))
+    rows = box.rows()
+    rows[0]["approved_code"] = "TEM"
+    with open(box.queue, "w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=sorter.REVIEW_COLS)
+        w.writeheader()
+        w.writerows(rows)
+    box.run(None, "--apply-review")
+    rec = json.loads((box.review / "_state" / "processed.json").read_text())["files"]
+    assert [e.get("approved_code") for e in rec.values()] == ["TEM"]

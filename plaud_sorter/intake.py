@@ -196,6 +196,16 @@ class Intake:
         try:
             files = json.loads((self.settings.state / 'processed.json').read_text(encoding='utf-8'))['files']
             r = files.get(digest) or {}
+            # PS-3 (Round 5): what Jason approved on the review list wins over what the sorter first suggested.
+            chosen = str(r.get('approved_code') or '').strip().upper()
+            if chosen == 'NONE':
+                return None
+            if chosen:
+                code = next((c for c in self.catalog if c.upper() == chosen), None)
+                if code is None:
+                    return None
+                return {'code': code, 'confidence': 1.0, 'second': '', 'reason': f'Jason chose {code} on the review list.',
+                        'dest': r.get('dest') if r.get('status') == 'filed' else None, 'approved': True}
             code = r.get('suggested_code')
             if code not in self.catalog:
                 return None
@@ -210,7 +220,9 @@ class Intake:
         past = self.earlier(digest) if digest else None
         info['earlier'] = past
         named = info['proposal']
-        if past:
+        if past and past.get('approved'):  # PS-3: Jason's own choice is not second-guessed by keywords
+            info['proposal'], info['clear'] = past['code'], True
+        elif past:
             firm = past['confidence'] >= self.settings.threshold and past['second'] not in self.catalog
             if past['code'] in info['evidence'] and firm:
                 info['proposal'] = past['code']

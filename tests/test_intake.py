@@ -131,3 +131,34 @@ def test_ambiguous_destinations(tmp_path):
     books=[dict(code='BLUE',title='Blue Garden')]
     assert not intake_catalog(settings,books)[0].get('folder')
     assert resolve_books(settings,books)[0].get('folder')
+
+
+def test_ps3_jasons_choice_on_the_review_list_wins(inbox):
+    """PS-3 (Round 5): the sorter suggested OAK, Jason approved BLUE. The intake must offer BLUE, not OAK."""
+    from plaud_sorter.util import sha256_file
+    t = inbox.choices()[pair[1]]
+    t.write_text('Oak Forest walk notes. Oak Forest again.')
+    d = sha256_file(t)
+    state = inbox.settings.state
+    state.mkdir(parents=True, exist_ok=True)
+    (state / 'processed.json').write_text(json.dumps({'files': {d: {
+        'source': str(t), 'status': 'filed', 'suggested_code': 'OAK', 'confidence': '0.95', 'second_choice': 'NONE',
+        'approved_code': 'BLUE', 'dest': str(t)}}}))
+    inbox.stage(pair)
+    info = json.loads(inbox.rows()[0]['info'])
+    assert info['proposal'] == 'BLUE' and info['clear'], info
+
+
+def test_ps3_leave_it_is_not_turned_into_a_firm_suggestion(inbox):
+    from plaud_sorter.util import sha256_file
+    t = inbox.choices()[pair[1]]
+    t.write_text('Walk notes with nothing about any book in them at all.')
+    d = sha256_file(t)
+    state = inbox.settings.state
+    state.mkdir(parents=True, exist_ok=True)
+    (state / 'processed.json').write_text(json.dumps({'files': {d: {
+        'source': str(t), 'status': 'review', 'suggested_code': 'OAK', 'confidence': '0.95', 'second_choice': 'NONE',
+        'approved_code': 'NONE'}}}))
+    inbox.stage(pair)
+    info = json.loads(inbox.rows()[0]['info'])
+    assert info['proposal'] != 'OAK' or not info['clear'], info

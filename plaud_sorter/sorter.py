@@ -485,6 +485,8 @@ def apply_review(s: Settings, books: list[dict]) -> dict:
         if code == NONE:
             r["done"] = "left alone " + datetime.now().strftime("%Y-%m-%d")
             counts["left_alone"] += 1
+            if r.get("sha256") and r["sha256"] in state["files"]:  # PS-3: his "leave it" is remembered too
+                state["files"][r["sha256"]]["approved_code"] = NONE
             continue
         book = by_code.get(code)
         if not book or not book.get("folder") or not Path(book["folder"]).exists():
@@ -505,8 +507,8 @@ def apply_review(s: Settings, books: list[dict]) -> dict:
         dest, what = safe_copy(src, Path(book["folder"]) / s.subfolder, digest)
         r["done"] = f"filed to {code} " + datetime.now().strftime("%Y-%m-%d")
         st = state["files"].setdefault(digest, {"source": str(src)})
-        st.update(status="filed", dest=str(dest), suggested_code=st.get("suggested_code", ""),
-                  note=f"approved as {code}", when=datetime.now().isoformat(timespec="seconds"))
+        st.update(status="filed", dest=str(dest), suggested_code=st.get("suggested_code", ""), approved_code=code,
+                  note=f"approved as {code}", when=datetime.now().isoformat(timespec="seconds"))  # PS-3: his choice is kept
         counts["filed"] += 1
         log.info("approved %s -> %s (%s)", src.name, dest, what)
     write_review(s, rows)
