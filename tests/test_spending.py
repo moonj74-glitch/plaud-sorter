@@ -388,3 +388,17 @@ def test_ps3_an_approval_is_remembered_in_the_record(box, capsys):
     box.run(None, "--apply-review")
     rec = json.loads((box.review / "_state" / "processed.json").read_text())["files"]
     assert [e.get("approved_code") for e in rec.values()] == ["TEM"]
+
+
+def test_long_prompts_to_haiku_are_priced_five_times_higher():
+    use = lambda n: {"input_tokens": n, "output_tokens": 1_000_000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}  # noqa: E731
+    cost = lambda m, n: budget.cost_of_usage(m, NS(**use(n)))  # noqa: E731
+    assert cost("claude-haiku-5-5", 100_000) == pytest.approx(0.01 + 0.50)
+    assert cost("claude-haiku-5-5-20261001", 200_000) == pytest.approx(0.10 + 2.50)
+    assert cost("claude-opus-5-5", 200_000) == pytest.approx(0.80 + 20.0)
+    assert budget.estimate_cost("claude-haiku-5-5", "x" * 200_000) > 5 * 200_000 * 0.125 / 1_000_000
+
+
+@pytest.mark.parametrize("odd", ["high", None, float("nan"), float("inf"), [1], "1e999", 85, -1])
+def test_a_strange_sureness_is_no_sureness(odd):
+    assert sorter._sureness(odd) == 0.0 and sorter._sureness("0.9") == 0.9

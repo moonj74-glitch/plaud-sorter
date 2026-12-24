@@ -48,6 +48,15 @@ Books:
 """
 
 
+def _sureness(value) -> float:
+    """From 0 to 1. Anything else (a word, 85) means not sure at all, so Jason decides."""
+    try:
+        n = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return n if 0 <= n <= 1 else 0.0
+
+
 def schema(codes: list[str]) -> dict:
     enum = codes + [NONE]
     return {
@@ -407,7 +416,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
 
         d = res.data
         code = d.get("book_code", NONE)
-        conf = max(0.0, min(1.0, float(d.get("confidence", 0) or 0)))
+        conf = _sureness(d.get("confidence"))
         info = {"suggested_code": code, "confidence": f"{conf:.2f}",
                 "second_choice": d.get("second_choice", ""), "short_title": d.get("short_title", ""),
                 "reason": d.get("reason", ""), "evidence": d.get("evidence", "")}

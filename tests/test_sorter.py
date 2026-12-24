@@ -160,11 +160,11 @@ def test_refusal_and_errors_do_not_stop_the_run(tmp_path, capsys):
     assert len(client2.calls) == 2
 
 
-def test_confidence_clamped(tmp_path):
+def test_a_confidence_outside_0_to_1_is_not_trusted(tmp_path):
     _, books_root, cfg = setup(tmp_path)
     main(["--config", str(cfg)], client=FakeClient(ans("TEM", 7)))
     state = json.loads((tmp_path / "review" / "_state" / "processed.json").read_text())
-    assert all(v["confidence"] == "1.00" for v in state["files"].values())
+    assert all(v["confidence"] == "0.00" and v["status"] == "review" for v in state["files"].values())
 
 
 class AuthenticationError(Exception):
