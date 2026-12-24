@@ -10,16 +10,31 @@ class Unsupported(Exception):
     pass
 
 
+def decode_text(raw: bytes) -> str:
+    """UTF-16 only when the file says so (a byte-order mark), or when it plainly is (every other byte zero in
+    ordinary text). PS-4 (Round 5): any even-length Windows "ANSI" file used to decode as UTF-16 and come out as
+    Chinese characters, which were then filed as good. Otherwise UTF-8, then Windows-1252."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    if len(raw) >= 4 and len(raw) % 2 == 0:
+        sample = raw[:4000]
+        odd, even = sample[1::2], sample[0::2]
+        for zeros, kind in ((odd, "utf-16-le"), (even, "utf-16-be")):
+            if zeros.count(0) >= 0.9 * len(zeros):
+                try:
+                    return raw.decode(kind)
+                except UnicodeDecodeError:
+                    break
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
 def extract_text(path: Path) -> str:
     ext = path.suffix.lower()
     if ext in TEXT_EXTS:
-        raw = path.read_bytes()
-        for enc in ("utf-8-sig", "utf-16"):
-            try:
-                return raw.decode(enc)
-            except UnicodeDecodeError:
-                continue
-        return raw.decode("cp1252", errors="replace")
+        return decode_text(path.read_bytes())
     if ext == ".docx":
         import docx  # python-docx
 
