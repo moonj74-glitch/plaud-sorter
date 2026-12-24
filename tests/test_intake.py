@@ -162,3 +162,36 @@ def test_ps3_leave_it_is_not_turned_into_a_firm_suggestion(inbox):
     inbox.stage(pair)
     info = json.loads(inbox.rows()[0]['info'])
     assert info['proposal'] != 'OAK' or not info['clear'], info
+
+
+def test_ps5_a_corrected_transcript_has_a_way_out(inbox):
+    """PS-5 (Round 5): file a recording, then bring in a corrected transcript for it. It used to stay in
+    "Did not finish" for good: finishing, leaving and changing project all failed."""
+    j, _ = inbox.stage(pair)
+    inbox.route(j, 'BLUE')
+    inbox.choices()[pair[1]].write_text('The Blue Garden, corrected transcript.')
+    k, _ = inbox.stage(pair)
+    with pytest.raises(ValueError, match='another transcript'):
+        inbox.route(k, 'BLUE')
+    stuck = next(r for r in inbox.rows() if r['id'] == k)
+    assert stuck['state'] == 'retry'
+    assert 'Keep both and stop asking' in page(inbox)
+    assert inbox.keep_both(k)
+    done = next(r for r in inbox.rows() if r['id'] == k)
+    assert done['state'] == 'filed' and done['recording'] == next(r for r in inbox.rows() if r['id'] == j)['recording']
+    assert json.loads(done['info'])['kept_both']
+    with closing(Store(inbox.database)) as db:  # the library keeps its first transcript; nothing overwritten
+        assert db.search('Unedited') and len(db.list_recordings()) == 1
+    assert 'Keep both and stop asking' not in page(inbox)
+    assert not inbox.keep_both(k), 'only an item stopped for that reason, and only once'
+
+
+def test_ps5_keep_both_is_refused_for_any_other_stop(inbox):
+    j, _ = inbox.stage(pair)
+    lock = DatabaseLock(inbox.database).acquire()
+    try:
+        with pytest.raises(RuntimeError):
+            inbox.route(j, 'BLUE')
+    finally:
+        lock.release()
+    assert not inbox.keep_both(j)

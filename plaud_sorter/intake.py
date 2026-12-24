@@ -5,6 +5,7 @@ renamed, overwritten or deleted. Every copy is checked byte for byte before it c
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -118,6 +119,9 @@ def plain(exc):
         return f'The copy was interrupted ({exc.strerror or exc}). Nothing was lost. Retry.'
     return str(exc)
 
+
+
+TWO_TRANSCRIPTS = 'RCC already has another transcript.'  # the one stop that keep_both() answers (PS-5)
 
 class Intake:
     def __init__(self, settings, books, database):
@@ -300,6 +304,27 @@ class Intake:
         with self.db:
             return bool(self.db.execute("UPDATE jobs SET state='left',error=NULL WHERE id=? AND state IN ('review','retry') AND project IS NULL", (job,)).rowcount)
 
+    def keep_both(self, job):
+        """PS-5 (Round 5): a corrected transcript for a recording already in the library stopped at "RCC already has
+        another transcript" and could never be finished, left or moved. This is the way out: both transcripts stay
+        (the library keeps its first one; the corrected copy stays in the project folder) and the item is done.
+        Nothing is deleted or overwritten. Only for an item that stopped for exactly that reason."""
+        row = self.db.execute('SELECT * FROM jobs WHERE id=?', (job,)).fetchone()
+        if not row or row['state'] != 'retry' or TWO_TRANSCRIPTS not in (row['error'] or ''):
+            return False
+        info = json.loads(row['info'])
+        info['kept_both'] = True
+        rid = None
+        items = json.loads(row['items'])
+        if 'audio' in items:
+            from rcc.storage import Store
+            with contextlib.suppress(Exception), closing(Store(self.database)) as store:
+                found = store.find_by_sha(items['audio']['digest'])
+                rid = found['id'] if found else None
+        with self.db:
+            return bool(self.db.execute("UPDATE jobs SET state='filed',recording=?,error=NULL,info=? WHERE id=? AND state='retry'",
+                                        (rid, json.dumps(info), job)).rowcount)
+
     def reopen(self, job):
         with self.db:
             return bool(self.db.execute("UPDATE jobs SET state='review' WHERE id=? AND state='left'", (job,)).rowcount)
@@ -414,7 +439,7 @@ class Intake:
                     text = extract_text(paths['transcript'])
                     prior = store.segments(rid)
                     if prior and (len(prior) != 1 or prior[0]['text'] != text):
-                        raise ValueError('RCC already has another transcript. Both copies kept. Review before linking.')
+                        raise ValueError(TWO_TRANSCRIPTS + ' Both copies kept. Review before linking.')
                     if not prior:
                         # Single untimed import. Never estimate speech timings or overwrite labels.
                         store.replace_segments(rid, [dict(start=0, end=0, text=text)])

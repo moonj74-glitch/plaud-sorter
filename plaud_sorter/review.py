@@ -92,6 +92,8 @@ def card(queue, row):
         out.append(f'<p role="alert" class="error">{esc(row["error"])}</p>')
     if row['state'] == 'filed':
         out.append(f'<p>In {esc(queue.catalog.get(row["project"], {}).get("title", row["project"]))}: {esc(row["folder"])}</p>')
+        if info.get('kept_both'):  # PS-5
+            out.append('<p class="why">Two transcripts are kept: the library has its first one, and this one is in the folder above.</p>')
         for other in info.get('also_in', []):
             out.append(f'<p class="why">Earlier copies are still in {esc(other)}. This program never deletes files.</p>')
         out.append(f'<p class="why">{"Recording Command Center #" + str(row["recording"]) if row["recording"] else "Transcript only. No recording was added to the library."}</p>')
@@ -101,6 +103,10 @@ def card(queue, row):
     elif row['project'] and row['project'] not in queue.catalog:
         out.append(f'<p>Some copies are already in {esc(row["folder"] or row["project"])}, but {esc(row["project"])} is no longer in your project list. '
                    'Nothing was lost. To finish, put it back in books.toml, then close this program and open it again.</p>')
+    elif row['project'] and row['state'] == 'retry' and 'already has another transcript' in (row['error'] or ''):
+        # PS-5: retrying can never finish this one, so offer the way out instead of a loop
+        out.append(f'<p>The library already has a different transcript for this recording. Both copies are kept: the library keeps its first one, '
+                   f'and this one is in {esc(row["folder"] or row["project"])}.</p>' + one(queue, row, 'keepboth', 'Keep both and stop asking'))
     elif row['project']:
         out.append(f'<p>Some copies are already in {esc(queue.catalog.get(row["project"], {}).get("title", row["project"]))}. Retrying finishes the rest and never makes a second copy.</p>')
         out.append(f'<form method="post"><input type="hidden" name="id" value="{row["id"]}"><input type="hidden" name="code" value="{esc(row["project"])}"><button name="action" value="file">Finish filing</button></form>')
@@ -196,6 +202,9 @@ def serve(queue, port=0):
                         message = 'Copied to the project you chose. The earlier copies were left alone.'
                     elif action == 'leave':
                         message = 'Left unfiled. You can bring it back under Finished.' if queue.leave(data['id'][0]) else 'That item has changed. Look again below.'
+                    elif action == 'keepboth':
+                        message = ('Done. Both transcripts are kept.' if queue.keep_both(data['id'][0])
+                                   else 'That item has changed. Look again below.')
                     elif action == 'reopen':
                         message = 'It is back in your list.' if queue.reopen(data['id'][0]) else 'That item has changed. Look again below.'
                     elif action == 'review':
