@@ -50,7 +50,7 @@ Put the key in its own environment variable, so it can't get mixed up with Claud
 setx BACKGROUND_ANTHROPIC_API_KEY "sk-ant-..."
 ```
 
-Close and reopen the terminal afterwards. The program reads `BACKGROUND_ANTHROPIC_API_KEY` first, then `ANTHROPIC_API_KEY`, then an `ant auth login` sign-in. Don't set `ANTHROPIC_API_KEY` for the whole PC: Claude Code also reads that name and would start billing your API credits instead of your Claude plan.
+Close and reopen the terminal afterwards. The program uses only `BACKGROUND_ANTHROPIC_API_KEY`. If it isn't set, nothing is sent: it never looks for another key. Don't set `ANTHROPIC_API_KEY` for the whole PC: Claude Code also reads that name and would start billing your API credits instead of your Claude plan.
 
 ## Run it
 
