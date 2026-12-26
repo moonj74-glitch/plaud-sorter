@@ -126,6 +126,8 @@ def test_a_recording_replaced_during_the_call_is_not_filed_by_the_old_answer(des
     client.messages.create = slow
     got = run(desk, BOOKS, client=client)
     assert got["filed"] == 0 and got["to_review"] == 1 and filed(desk) == []
+    [entry] = json.loads((desk.state / "processed.json").read_text("utf-8"))["files"].values()
+    assert "approve" not in entry["why_in_review"] and "next run" in entry["why_in_review"]
 
 
 # The page on this computer. It needs the recording library beside it.
@@ -165,6 +167,19 @@ def test_an_export_that_moved_is_filed_from_its_new_place(queue, tmp_path, now):
     [job] = queue.rows()
     queue.route(job["id"], "BLUE")
     assert [p.name for p in (tmp_path / "blue").rglob("*.txt")] == [Path(now).name]
+
+
+def test_an_export_that_moved_is_found_though_another_took_its_name(queue, tmp_path):
+    (tmp_path / "inbox/sub").mkdir()
+    old = tmp_path / "inbox/a.txt"
+    old.write_text("Notes for the garden.", "utf-8")
+    queue.import_all()
+    [job] = queue.rows()
+    old.rename(tmp_path / "inbox/sub/a.txt")
+    old.write_text("A corrected export about the garden.", "utf-8")
+    queue.import_all()
+    queue.route(job["id"], "BLUE")
+    assert [p.read_text("utf-8") for p in (tmp_path / "blue").rglob("*.txt")] == ["Notes for the garden."]
 
 
 def test_a_failed_import_is_not_called_an_empty_folder(queue, tmp_path):

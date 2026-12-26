@@ -215,6 +215,10 @@ def queue_reviews(s: Settings, state: dict) -> None:
         e.pop("listed")
 
 
+class Replaced(OSError):
+    """Another recording took this name while its answer was on the way."""
+
+
 def safe_copy(src: Path, dest_dir: Path, digest: str) -> tuple[Path, str]:
     """Copy src into dest_dir without overwriting anything. Returns (path, what happened)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -228,7 +232,7 @@ def safe_copy(src: Path, dest_dir: Path, digest: str) -> tuple[Path, str]:
     try:
         shutil.copy2(src, target)
         if sha256_file(target) != digest:  # replaced since it was read, so the decision isn't about this one
-            raise OSError("the recording changed while it was being sorted")
+            raise Replaced("the recording changed while it was being sorted")
     except OSError:
         target.unlink(missing_ok=True)  # don't leave half a file in the book's folder
         raise
@@ -442,6 +446,8 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         else:
             try:
                 dest, what = safe_copy(fp, Path(book["folder"]) / s.subfolder, digest)
+            except Replaced:
+                why = "another recording took this name while it was being sorted; the next run sorts the new one"
             except OSError as e:  # the answer is paid for, so keep it
                 why = f"could not be copied to {code} ({type(e).__name__}); approve it to try again"
 

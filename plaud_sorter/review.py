@@ -135,7 +135,7 @@ def page(queue, message='', problems=()):
                + '</select></label><label>Title (optional)<input maxlength="200" name="title"></label><button name="action" value="review">Check these files</button></form></details>')
     done = by['left'] + by['filed'][:SHOWN_DONE]  # what is left unfiled can only be brought back from here
     if done:
-        out.append(f'<details><summary>Finished · {len(by['left']) + len(by['filed'])}</summary>' + ''.join(card(queue, r) for r in done)
+        out.append(f'<details><summary>Finished · {len(by["left"]) + len(by["filed"])}</summary>' + ''.join(card(queue, r) for r in done)
                    + (f'<p>Showing the latest {SHOWN_DONE} filed.</p>' if len(by['filed']) > SHOWN_DONE else '') + '</details>')
     return ''.join(out) + '</main></body></html>'
 
