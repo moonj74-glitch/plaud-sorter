@@ -286,9 +286,18 @@ class Intake:
             created = self.db.execute('INSERT OR IGNORE INTO jobs(id,items,info,state) VALUES(?,?,?,?)',
                                       (job, json.dumps(items), json.dumps(info), 'review')).rowcount
             if not created:  # the same export, moved or renamed since: file it from where it is now
-                old = json.loads(self.db.execute('SELECT items FROM jobs WHERE id=?', (job,)).fetchone()['items'])
-                if any(x['source'] not in files or sha256_file(files[x['source']]) != x['digest'] for x in old.values()):
-                    self.db.execute("UPDATE jobs SET items=? WHERE id=? AND state!='filed'", (json.dumps(items), job))
+                def there(x):
+                    try:
+                        return x['source'] in files and sha256_file(files[x['source']]) == x['digest']
+                    except OSError:
+                        return False
+                old = self.db.execute('SELECT items, info FROM jobs WHERE id=?', (job,)).fetchone()
+                if not all(map(there, json.loads(old['items']).values())):
+                    was = json.loads(old['info'])  # the file name counts as evidence, so a new name is looked at again
+                    was.update(self.propose(' '.join([was['title'], *[x['name'] for x in items.values()], text]),
+                                            items.get('transcript', {}).get('digest')))
+                    self.db.execute("UPDATE jobs SET items=?, info=? WHERE id=? AND state!='filed'",
+                                    (json.dumps(items), json.dumps(was), job))
         return job, bool(created)
 
     def destination(self, code):

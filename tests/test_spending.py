@@ -224,20 +224,20 @@ def test_two_runs_never_overlap(tmp_path):
 
 def test_a_recording_that_cannot_be_copied_waits_for_approval(box, monkeypatch):
     box.add()
-    real = sorter.shutil.copy2
+    real = sorter.shutil.copyfile
 
     def half(src, dest):
         dest.write_bytes(b"half")
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(sorter.shutil, "copy2", half)
+    monkeypatch.setattr(sorter.shutil, "copyfile", half)
     client = FakeClient(ans())
     for _ in range(3):
         assert box.run(client) == 0
     assert len(client.calls) == 1 and list((box.book / "Plaud Recordings").iterdir()) == []
     [row] = box.rows()
     assert row["suggested_code"] == "TEM" and "could not be copied" in row["why_in_review"]
-    monkeypatch.setattr(sorter.shutil, "copy2", real)
+    monkeypatch.setattr(sorter.shutil, "copyfile", real)
     rows = box.rows()  # v: approved by column name (the list now ends with sha256)
     rows[0]["approved_code"] = "TEM"
     with open(box.queue, "w", encoding="utf-8", newline="") as fh:

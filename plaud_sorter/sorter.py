@@ -136,6 +136,7 @@ def resolve_books(s: Settings, books: list[dict]) -> list[dict]:
                 name = _norm(d.name)
                 if code in name.split() or any(name == n or name.startswith(n + " ") for n in names):
                     matches.append(d)
+            matches = list({d.resolve(): d for d in matches}.values())  # the same folder listed twice is one place
             if len(matches) == 1:
                 b["folder"] = str(matches[0])
         out.append(b)
@@ -230,9 +231,10 @@ def safe_copy(src: Path, dest_dir: Path, digest: str) -> tuple[Path, str]:
         target = dest_dir / f"{src.stem} (copy {n}){src.suffix}"
         n += 1
     try:
-        shutil.copy2(src, target)
+        shutil.copyfile(src, target)  # not yet its read-only mark, which would stop the clean-up below
         if sha256_file(target) != digest:  # replaced since it was read, so the decision isn't about this one
             raise Replaced("the recording changed while it was being sorted")
+        shutil.copystat(src, target)
     except OSError:
         target.unlink(missing_ok=True)  # don't leave half a file in the book's folder
         raise
@@ -510,13 +512,17 @@ def apply_review(s: Settings, books: list[dict]) -> dict:
                 state["files"][r["sha256"]]["approved_code"] = NONE
             continue
         book = by_code.get(code)
-        if not book or not book.get("folder") or not Path(book["folder"]).exists():
+        if not book or not book.get("folder") or not os.path.exists(book["folder"]):  # os.path: a refusal is a no, not an error
             import difflib
             hint = difflib.get_close_matches(code, list(by_code), n=1)
             suffix = f" (did you mean {hint[0]}?)" if hint and hint[0] != code else ""
             counts["problems"].append(f"{src.name}: no folder found for {code}{suffix}")
             continue
-        if not src.exists():
+        before = state["files"].get(r.get("sha256") or "", {})
+        if before.get("status") == "filed" and before.get("approved_code") == code and os.path.exists(before.get("dest") or ""):
+            r["done"] = f"filed to {code} {before.get('when', '')[:10]}"  # the list was open when it was filed
+            continue
+        if not os.path.exists(src):
             counts["problems"].append(f"{src.name}: recording no longer in the inbox")
             continue
         try:

@@ -199,3 +199,81 @@ def test_a_failed_import_is_not_called_an_empty_folder(queue, tmp_path):
     t.join()
     server.server_close()
     assert "Nothing was brought in" in got[0] and "blank.txt" in got[0] and "were found" not in got[0]
+
+
+def test_a_filing_done_while_the_list_was_open_is_not_undone_by_a_newer_recording(desk, monkeypatch):
+    path = say(desk, "a.txt")
+    run(desk, BOOKS, client=FakeClient(ans(0.5)))
+    approve_all(desk)
+    monkeypatch.setattr(sorter, "write_review", lambda *_: (_ for _ in ()).throw(PermissionError("in use")))
+    apply_review(desk, BOOKS)
+    monkeypatch.undo()
+    path.write_text("Another recording that took the same name.", "utf-8")
+    got = apply_review(desk, BOOKS)
+    [row] = sorter.read_review(desk.review / "review_queue.csv")
+    assert row["done"].startswith("filed to TEM") and got["filed"] == 0 and got["problems"] == []
+
+
+def test_a_read_only_replacement_does_not_stay_in_the_book(tmp_path):
+    src, book = tmp_path / "a.txt", tmp_path / "book"
+    src.write_text("other words", "utf-8")
+    src.chmod(0o444)
+    with pytest.raises(sorter.Replaced):
+        sorter.safe_copy(src, book, "0" * 64)
+    assert list(book.iterdir()) == []
+
+
+def test_a_folder_that_refuses_a_look_does_not_stop_the_rest(desk, monkeypatch):
+    for n in "12":
+        say(desk, f"{n}.txt", f"Recording {n}. " * 5)
+    run(desk, BOOKS, client=FakeClient(ans(0.5)))
+    approve_all(desk)
+    real = Path.exists
+
+    def refused(self, **k):
+        if self.name == "1.txt":
+            raise PermissionError(13, "refused")
+        return real(self, **k)
+    monkeypatch.setattr(Path, "exists", refused)
+    assert apply_review(desk, BOOKS)["filed"] >= 1
+
+
+def test_the_same_root_listed_twice_is_one_place(tmp_path):
+    (tmp_path / "Books/WH1 Harbor").mkdir(parents=True)
+    s = Settings({"book_roots": ["Books", "./Books/../Books"]}, tmp_path)
+    assert resolve_books(s, [{"code": "WH1", "title": "Harbor"}])[0].get("folder")
+
+
+def test_a_new_file_name_is_looked_at_again(queue, tmp_path):
+    (tmp_path / "red").mkdir()
+    queue.catalog["RED"] = dict(code="RED", title="The Red House", folder=str(tmp_path / "red"))
+    old = tmp_path / "inbox/BLUE.txt"
+    old.write_text("Some words.", "utf-8")
+    queue.import_all()
+    [job] = queue.rows()
+    assert json.loads(job["info"])["proposal"] == "BLUE"
+    old.rename(tmp_path / "inbox/RED.txt")
+    queue.import_all()
+    [job] = queue.rows()
+    assert json.loads(job["info"])["proposal"] == "RED"
+
+
+def test_an_unreadable_file_at_the_old_name_does_not_stop_the_new_one(queue, tmp_path, monkeypatch):
+    from plaud_sorter import intake
+    (tmp_path / "inbox/sub").mkdir()
+    old = tmp_path / "inbox/a.txt"
+    old.write_text("Notes for the garden.", "utf-8")
+    queue.import_all()
+    old.rename(tmp_path / "inbox/sub/a.txt")
+    old.write_text("held", "utf-8")
+    real = intake.sha256_file
+
+    def held(path):
+        if Path(path) == old:
+            raise PermissionError(13, "in use")
+        return real(path)
+    monkeypatch.setattr(intake, "sha256_file", held)
+    queue.import_all()
+    [job] = queue.rows()
+    queue.route(job["id"], "BLUE")
+    assert [p.read_text("utf-8") for p in (tmp_path / "blue").rglob("*.txt")] == ["Notes for the garden."]
