@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from .ai import call_json, cost_nothing, is_fatal
+from .ai import call_json, cost_nothing, is_fatal, worth_waiting
 from .budget import Budget, CapReached, PriceUnknown, attempts, cost_of_usage, estimate_cost, price_for
 from .extract import Unsupported, extract_text, fit_text
 from .util import atomic_write_json, atomic_write_text, csv_safe, sha256_file
@@ -117,7 +117,8 @@ def _norm(s: str) -> str:
 
 def resolve_books(s: Settings, books: list[dict]) -> list[dict]:
     """Give each book a folder. A folder written in books.toml wins. Otherwise
-    look in book_roots for a subfolder named with the book's code or title."""
+    look in book_roots for the one subfolder named with the book's code or title.
+    When several fit, none is chosen, so nothing is filed to the wrong book."""
     subdirs = []
     for root in s.book_roots:
         if root.exists():
@@ -130,11 +131,13 @@ def resolve_books(s: Settings, books: list[dict]) -> list[dict]:
         else:
             code = b["code"].lower()
             names = [_norm(n) for n in [b["title"].split("(")[0], *b.get("aliases", [])] if _norm(n)]
+            matches = []
             for d in subdirs:
                 name = _norm(d.name)
                 if code in name.split() or any(name == n or name.startswith(n + " ") for n in names):
-                    b["folder"] = str(d)
-                    break
+                    matches.append(d)
+            if len(matches) == 1:
+                b["folder"] = str(matches[0])
         out.append(b)
     return out
 
@@ -224,6 +227,8 @@ def safe_copy(src: Path, dest_dir: Path, digest: str) -> tuple[Path, str]:
         n += 1
     try:
         shutil.copy2(src, target)
+        if sha256_file(target) != digest:  # replaced since it was read, so the decision isn't about this one
+            raise OSError("the recording changed while it was being sorted")
     except OSError:
         target.unlink(missing_ok=True)  # don't leave half a file in the book's folder
         raise
@@ -386,7 +391,8 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                         atomic_write_json(state_path, state)
                     raise
                 log.error("API call failed for %s: %s", fp, e)
-                state["files"][digest] = {"source": key, "status": "error", "attempts": tries + 1,
+                state["files"][digest] = {"source": key, "status": "error",
+                                          "attempts": tries if worth_waiting(e) else tries + 1,
                                           "note": f"{type(e).__name__}: {e}"}
                 counts["failed"] += 1
                 atomic_write_json(state_path, state)
@@ -507,20 +513,32 @@ def apply_review(s: Settings, books: list[dict]) -> dict:
         if not src.exists():
             counts["problems"].append(f"{src.name}: recording no longer in the inbox")
             continue
-        digest = sha256_file(src)
+        try:
+            digest = sha256_file(src)
+        except OSError as e:
+            counts["problems"].append(f"{src.name}: could not be read ({e}); run this again")
+            continue
         if r.get("sha256") and r["sha256"] != digest:  # PS-2: never file other contents under this row's decision
             r["done"] = "not filed: a newer recording now has this name " + datetime.now().strftime("%Y-%m-%d")
             counts["problems"].append(f"{src.name}: a newer recording has replaced the one this row was about, so nothing "
                                       "was filed. The newer one has its own row.")
             continue
-        dest, what = safe_copy(src, Path(book["folder"]) / s.subfolder, digest)
+        try:
+            dest, what = safe_copy(src, Path(book["folder"]) / s.subfolder, digest)
+        except OSError as e:
+            counts["problems"].append(f"{src.name}: could not be copied to {code} ({e}); run this again")
+            continue
         r["done"] = f"filed to {code} " + datetime.now().strftime("%Y-%m-%d")
         st = state["files"].setdefault(digest, {"source": str(src)})
         st.update(status="filed", dest=str(dest), suggested_code=st.get("suggested_code", ""), approved_code=code,
                   note=f"approved as {code}", when=datetime.now().isoformat(timespec="seconds"))  # PS-3: his choice is kept
         counts["filed"] += 1
         log.info("approved %s -> %s (%s)", src.name, dest, what)
-    write_review(s, rows)
-    atomic_write_json(state_path, state)
+    atomic_write_json(state_path, state)  # first: the copies are made, whatever happens to the list
+    try:
+        write_review(s, rows)
+    except PermissionError:
+        counts["problems"].append("review_queue.csv is open in another program. The filing is recorded; "
+                                  "close it and run this again to bring the list up to date.")
     append_filing_log(s, state)
     return counts

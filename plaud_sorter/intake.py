@@ -285,6 +285,10 @@ class Intake:
         with self.db:
             created = self.db.execute('INSERT OR IGNORE INTO jobs(id,items,info,state) VALUES(?,?,?,?)',
                                       (job, json.dumps(items), json.dumps(info), 'review')).rowcount
+            if not created:  # the same export, moved or renamed since: file it from where it is now
+                old = json.loads(self.db.execute('SELECT items FROM jobs WHERE id=?', (job,)).fetchone()['items'])
+                if any(x['source'] not in files for x in old.values()):
+                    self.db.execute("UPDATE jobs SET items=? WHERE id=? AND state!='filed'", (json.dumps(items), job))
         return job, bool(created)
 
     def destination(self, code):

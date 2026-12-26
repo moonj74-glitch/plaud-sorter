@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from .intake import AUDIO, MAX_LISTED, Intake, plain
-from .sorter import Settings, _norm
+from .sorter import Settings, resolve_books
 from .util import load_toml, load_books
 
 STYLE = """
@@ -24,32 +24,6 @@ select,input,button{min-height:48px}.quiet{background:white;color:#0b4f45;border
 @media (prefers-color-scheme:dark){body{background:#101b1e;color:#e6efee}article,form,.status,.tally li,select,input{background:#18272b;color:#e6efee}
 small,.why{color:#a9bdc2}b{color:#7fd6bd}.error{color:#ffb3a3}.quiet{background:#18272b;color:#9fe3cf}a{color:#9fe3cf}article form{background:none}}
 """
-
-
-def intake_catalog(s: Settings, books: list[dict]) -> list[dict]:
-    """Give each book a folder. A folder written in books.toml wins. Otherwise
-    look in book_roots for a subfolder named with the book's code or title."""
-    subdirs = []
-    for root in s.book_roots:
-        if root.exists():
-            subdirs += [d for d in root.iterdir() if d.is_dir()]
-    out = []
-    for b in books:
-        b = dict(b)
-        if b.get("folder"):
-            b["folder"] = str(s.p(b["folder"]))
-        else:
-            code = b["code"].lower()
-            names = [_norm(n) for n in [b["title"].split("(")[0], *b.get("aliases", [])] if _norm(n)]
-            matches = []
-            for d in subdirs:
-                name = _norm(d.name)
-                if code in name.split() or any(name == n or name.startswith(n + " ") for n in names):
-                    matches.append(d)
-            if len(matches) == 1:
-                b["folder"] = str(matches[0])
-        out.append(b)
-    return out
 
 
 STATES = {'review': 'Needs your choice', 'retry': 'Did not finish', 'copying': 'Interrupted', 'filed': 'Filed', 'left': 'Left unfiled'}
@@ -159,10 +133,10 @@ def page(queue, message='', problems=()):
     out.append('<details><summary>Pair two files by hand</summary><form method="post"><label>Recording<select name="audio"><option value="">No recording</option>'
                + options(True) + '</select></label><label>Transcript<select name="text"><option value="">No transcript</option>' + options(False)
                + '</select></label><label>Title (optional)<input maxlength="200" name="title"></label><button name="action" value="review">Check these files</button></form></details>')
-    done = by['filed'] + by['left']
+    done = by['left'] + by['filed'][:SHOWN_DONE]  # what is left unfiled can only be brought back from here
     if done:
-        out.append(f'<details><summary>Finished · {len(done)}</summary>' + ''.join(card(queue, r) for r in done[:SHOWN_DONE])
-                   + (f'<p>Showing the latest {SHOWN_DONE}.</p>' if len(done) > SHOWN_DONE else '') + '</details>')
+        out.append(f'<details><summary>Finished · {len(by['left']) + len(by['filed'])}</summary>' + ''.join(card(queue, r) for r in done)
+                   + (f'<p>Showing the latest {SHOWN_DONE} filed.</p>' if len(by['filed']) > SHOWN_DONE else '') + '</details>')
     return ''.join(out) + '</main></body></html>'
 
 
@@ -198,7 +172,8 @@ def serve(queue, port=0):
                         got = queue.import_all()
                         problems = got['problems']
                         message = (f'{got["new"]} new. {got["known"]} already here, so not repeated.'
-                                   if got['new'] or got['known'] else 'No recordings or transcripts were found.')
+                                   if got['new'] or got['known'] else 'Nothing was brought in. See the problems below.'
+                                   if problems else 'No recordings or transcripts were found.')
                     elif action == 'clear':
                         done, problems = queue.route_clear()
                         message = f'{done} filed. Every copy was checked.'
@@ -240,7 +215,7 @@ def main():
     parser.add_argument('--db', type=Path, required=True, help='Separate RCC import profile')
     args = parser.parse_args()
     settings = Settings(load_toml(args.config), args.config.resolve().parent)
-    books = intake_catalog(settings, load_books(settings.books_file))
+    books = resolve_books(settings, load_books(settings.books_file))
     with serve(Intake(settings, books, args.db)) as server:
         print(f'Open http://127.0.0.1:{server.server_port}/ on this computer. Ctrl+C to close.', flush=True)
         server.serve_forever()

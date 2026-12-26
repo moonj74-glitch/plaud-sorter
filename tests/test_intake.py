@@ -4,8 +4,8 @@ from pathlib import Path
 from contextlib import closing
 import pytest
 from plaud_sorter.intake import Intake
-from plaud_sorter.review import page, intake_catalog
-from plaud_sorter.sorter import Settings
+from plaud_sorter.review import page
+from plaud_sorter.sorter import Settings, resolve_books
 pytest.importorskip("rcc", reason="Optional intake integration requires the RCC source on PYTHONPATH")
 from rcc.storage import Store
 from rcc.database_lock import DatabaseLock
@@ -124,13 +124,11 @@ def test_reject_missing_or_blank(inbox):
     with pytest.raises(ValueError):inbox.stage(pair)
 
 def test_ambiguous_destinations(tmp_path):
-    from plaud_sorter.sorter import resolve_books
     settings=Settings({"book_roots":[str(tmp_path)]}, tmp_path)
     for key in ['BLUE first','BLUE second']:
         (tmp_path/key).mkdir()
     books=[dict(code='BLUE',title='Blue Garden')]
-    assert not intake_catalog(settings,books)[0].get('folder')
-    assert resolve_books(settings,books)[0].get('folder')
+    assert not resolve_books(settings,books)[0].get('folder')
 
 
 def test_ps3_jasons_choice_on_the_review_list_wins(inbox):
