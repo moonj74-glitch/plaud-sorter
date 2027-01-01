@@ -130,7 +130,10 @@ def test_a_run_that_died_during_a_call_is_counted_by_the_next(box):
         box.run(client)
     box.run(None, "--dry-run")
     assert box.spent() == []  # a dry run changes nothing
-    box.run(FakeClient(ans()))
+    waiting = FakeClient(ans())
+    box.run(waiting)
+    assert not waiting.calls  # it may have been paid for: nobody asks again by themselves
+    box.run(FakeClient(ans()), "--retry-failed")
     first, second = box.spent()
     assert "earlier run stopped" in first["note"] and first["cost_usd"] > 0.38 > second["cost_usd"]
 

@@ -76,3 +76,24 @@ def test_unique_title_with_trailing_book_code_still_found(desk):
     folder = desk.book_roots[0] / BOOKS[0]["title"]
     named = folder.rename(folder.with_name("The Excluded Middle (TEM)"))
     assert sorter.resolve_books(desk, BOOKS)[0].get("folder") == str(named.resolve())
+
+
+def test_a_person_may_ask_again_after_a_lost_reply_and_the_list_follows(desk):
+    say(desk, "walk.txt")
+    client = FakeClient(TimeoutError("lost"), ans(.3), TimeoutError("unused"))
+    sorter.run(desk, BOOKS, client=client)
+    sheet = desk.review / "review_queue.csv"
+    assert "retry-failed" in sheet.read_text(encoding="utf-8-sig")
+    sorter.run(desk, BOOKS, client=client, retry_failed=True)
+    rows = [r for r in sorter.read_review(sheet) if not r["done"]]
+    assert len(client.calls) == 2 and len(rows) == 1 and rows[0]["suggested_code"] == "TEM"
+    sorter.run(desk, BOOKS, client=client, retry_failed=True)
+    assert len(client.calls) == 2  # answered now: an unsure answer is not asked for twice
+
+
+def test_a_retry_that_files_the_recording_leaves_no_open_row(desk):
+    say(desk, "walk.txt")
+    client = FakeClient(TimeoutError("lost"), ans(.95))
+    sorter.run(desk, BOOKS, client=client)
+    assert sorter.run(desk, BOOKS, client=client, retry_failed=True)["filed"] == 1
+    assert [r for r in sorter.read_review(desk.review / "review_queue.csv") if not r["done"]] == []

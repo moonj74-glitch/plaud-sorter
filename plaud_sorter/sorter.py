@@ -232,6 +232,11 @@ def _review_rows(s, state):
     restore = not sheet.exists()
     rows = read_review(sheet)
     _bind_legacy_rows(rows, state)
+    for r in list(rows):  # a retried recording: its old, still unanswered row gives way to what is known now
+        entry = state["files"].get(r.get("sha256"), {})
+        if not r.get("done") and not r.get("approved_code") and entry.get("source") == r["source"]:
+            if entry.get("status") == "filed" or (entry.get("status") == "review" and entry.get("listed") is False):
+                rows.remove(r)
     present = {(r["source"], r.get("sha256")) for r in rows}
     missing = []
     for digest, entry in state["files"].items():
@@ -434,7 +439,9 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         if prev and prev["status"] != "skipped":
             # API errors are retried on later runs, up to MAX_ATTEMPTS.
             auto_retry = prev["status"] == "error" and prev.get("attempts", 1) < MAX_ATTEMPTS
-            if not (auto_retry or (retry_failed and prev["status"] in ("error", "declined"))):
+            # A reply that may have been paid for is asked for again only on a person's own --retry-failed.
+            again = prev["status"] in ("error", "declined") or (prev["status"] == "review" and prev.get("reply_lost"))
+            if not (auto_retry or (retry_failed and again)):
                 if key != prev["source"] and key not in prev.get("other_sources", []):
                     prev.setdefault("other_sources", []).append(key)
                 counts["unchanged"] += 1
@@ -474,10 +481,12 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             continue
         unconfirmed = guard.exists()
         if kept is None and (unconfirmed or len(text.strip()) < 20):
-            why = ("a previous call may have been paid for but its answer was not saved"
+            why = ("a previous call may have been paid for but its answer was not saved; choose a book, or run again with --retry-failed"
                    if unconfirmed else "short transcript; please choose a book")
             state["files"][digest] = {"source": key, "status": "review", "why_in_review": why,
                                       "listed": False, "when": datetime.now().isoformat(timespec="seconds")}
+            if unconfirmed:
+                state["files"][digest]["reply_lost"] = True
             counts["to_review"] += 1
             log.warning("review: %s (%s)", fp, why)
             if unconfirmed and not dry_run:
@@ -540,9 +549,9 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                     _drop_answer(guard)
                 else:
                     counts["spent_usd"] += budget.assume_spent(type(e).__name__)
-                    why = "The reply was lost and the call may have been paid for. Please choose a book."
+                    why = "The reply was lost and the call may have been paid for. Please choose a book, or run again with --retry-failed."
                     state["files"][digest] = {"source": key, "status": "review", "listed": False,
-                                              "why_in_review": why, "note": type(e).__name__}
+                                              "why_in_review": why, "reply_lost": True, "note": type(e).__name__}
                     counts["failed"] += 1
                     counts["to_review"] += 1
                     log.warning("%s: %s", fp, why)
