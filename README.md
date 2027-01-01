@@ -83,7 +83,7 @@ These caps and this log are Plaud Sorter's own. What the other programs spend is
 
 The model and effort are set under `[claude]` (Claude Opus 5.5 at medium effort by default; $4 in, $20 out per million tokens). Very long transcripts (over 200,000 characters) are sent as their start, middle and end.
 
-If a request is declined by Claude's safety checks, the API retries it once on Claude Opus 5 in the same call; if it is still declined, the recording is marked declined and tried again only with `--retry-failed`. Network and overload errors, and answers that can't be used, are tried again on the next run, up to 3 times in all. A wrong or missing API key, or an empty credit balance, stops the run without marking any file.
+If a request is declined by Claude's safety checks, the API retries it once on Claude Opus 5 in the same call; if it is still declined, the recording is marked declined and tried again only with `--retry-failed`. A refused connection or overload can be retried. If the call may have been paid for but no reply was saved, the recording goes to manual review instead, even with `--retry-failed`. An unusable reply is tried up to 3 times in all. A wrong or missing API key, or an empty credit balance, stops the run without marking any file.
 
 ## The recording inbox
 

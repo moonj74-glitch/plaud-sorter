@@ -346,12 +346,20 @@ class Intake:
 
     def route_clear(self):
         """File every item whose suggestion is clear and whose folder is ready. Stops for nothing; reports each."""
+        from .sorter import load_state
+        decisions = load_state(self.settings.state / 'processed.json')['files']
         done, problems = 0, []
         for r in self.rows():
             info = json.loads(r['info'])
             if r['state'] != 'review' or not info.get('clear') or not self.catalog.get(info['proposal'], {}).get('folder'):
                 continue
             try:
+                digest = json.loads(r['items']).get('transcript', {}).get('digest')
+                latest = decisions.get(digest, {})
+                code = latest.get('approved_code') or latest.get('suggested_code')
+                if code and code.upper() != info['proposal'].upper():
+                    problems.append((info['proposal'], f'The sorter now says {code}. Check the project before filing.'))
+                    continue
                 self.route(r['id'], info['proposal'])
                 done += 1
             except Exception as e:

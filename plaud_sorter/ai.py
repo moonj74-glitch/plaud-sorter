@@ -53,7 +53,8 @@ def cost_nothing(e: Exception) -> bool:
     status = getattr(e, "status_code", None)
     if isinstance(status, int) and status >= 400:
         return status < 500 or status in (503, 529)
-    return is_fatal(e) or type(getattr(e, "__cause__", None)).__name__ in ("ConnectError", "ConnectTimeout")
+    return (is_fatal(e) or str(e).strip().casefold() in {"overloaded", "overloaded_error"}
+            or type(getattr(e, "__cause__", None)).__name__ in ("ConnectError", "ConnectTimeout"))
 
 
 def worth_waiting(e: Exception) -> bool:

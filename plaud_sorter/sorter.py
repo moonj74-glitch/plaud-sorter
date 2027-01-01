@@ -19,6 +19,7 @@ import shutil
 import sys
 import tempfile
 import unicodedata
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -127,6 +128,15 @@ def resolve_books(s: Settings, books: list[dict]) -> list[dict]:
     for root in s.book_roots:
         if root.exists():
             subdirs += [d for d in root.iterdir() if d.is_dir()]
+    # Main allowed a code anywhere or a title followed by a suffix. Never give
+    # such a match to one book when the folder names another book exactly.
+    owners = {}
+    for b in books:
+        code = _norm(b["code"])
+        for term in [b["title"], b["title"].split("(")[0], *b.get("aliases", [])]:
+            name = _norm(term)
+            for label in (code, name, f"{code} {name}", f"{name} {code}"):
+                owners.setdefault(label, set()).add(b["code"])
     out = []
     for b in books:
         b = dict(b)
@@ -136,16 +146,14 @@ def resolve_books(s: Settings, books: list[dict]) -> list[dict]:
             code = _norm(b["code"])
             names = [_norm(n) for n in [b["title"].split("(")[0], *b.get("aliases", [])] if _norm(n)]
             matches = set()
-            definite = set()
             for d in subdirs:
                 name = _norm(d.name)
-                if name in names or name == code or any(name == f"{code} {n}" for n in names):
-                    definite.add(d.resolve())
+                if code in name.split() or any(name == n or name.startswith(n + " ") for n in names):
                     matches.add(d.resolve())
-                elif any(name.startswith(n + " ") for n in names):
-                    matches.add(d.resolve())  # a prefix raises doubt but cannot establish ownership
-            if len(matches) == 1 and definite:
-                b["folder"] = str(next(iter(definite)))
+            if len(matches) == 1:
+                folder = matches.pop()
+                if not owners.get(_norm(folder.name), set()) - {b["code"]}:
+                    b["folder"] = str(folder)
         out.append(b)
     return out
 
@@ -174,10 +182,10 @@ def read_review(path: Path) -> list[dict]:
     if not path.exists():
         return []
     with open(path, encoding="utf-8-sig", newline="") as fh:
-        return list(csv.DictReader(fh))
+        return [dict.fromkeys(REVIEW_COLS, "") | row for row in csv.DictReader(fh)]
 
 
-def write_review(s: Settings, rows: list[dict]) -> None:
+def write_review(s: Settings, rows: list[dict], missing=()) -> None:
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=REVIEW_COLS, extrasaction="ignore")
     w.writeheader()
@@ -189,7 +197,9 @@ def write_review(s: Settings, rows: list[dict]) -> None:
           "approved_code column of review_queue.csv (or NONE to leave it), save, then run "
           "`python -m plaud_sorter --config config.toml --apply-review`.", ""]
     open_rows = [r for r in rows if not r.get("done")]
-    if not open_rows:
+    for source in missing:
+        md.append(f"- **Missing from the spreadsheet:** `{source}`. Check whether the row was deleted or lost during sync.")
+    if not open_rows and not missing:
         md.append("Nothing waiting.")
     for r in open_rows:
         md.append(f"- **{r['short_title'] or Path(r['source']).name}**: suggested "
@@ -206,7 +216,8 @@ def _bind_legacy_rows(rows, state):
     """Only an already-listed, unique review can establish a legacy row's identity."""
     claimed = {r.get("sha256") for r in rows}
     for row in rows:
-        if row.get("done") or row.get("sha256"):
+        # A filename alone can never transfer an old approval to new bytes.
+        if row.get("done") or row.get("sha256") or row.get("approved_code"):
             continue
         matches = [digest for digest, entry in state["files"].items()
                    if entry["source"] == row["source"] and entry["status"] == "review"
@@ -216,22 +227,37 @@ def _bind_legacy_rows(rows, state):
             claimed.add(matches[0])
 
 
+def _review_rows(s, state):
+    sheet = s.review / "review_queue.csv"
+    restore = not sheet.exists()
+    rows = read_review(sheet)
+    _bind_legacy_rows(rows, state)
+    present = {(r["source"], r.get("sha256")) for r in rows}
+    missing = []
+    for digest, entry in state["files"].items():
+        if (entry["status"] == "review" and not entry.get("approved_code")
+                and (entry["source"], digest) not in present):
+            # A deleted row and a stale synced sheet look the same. Warn without
+            # undoing a deliberate deletion. Unverified legacy approvals need a fresh row.
+            if restore or entry.get("listed") is False or (entry["source"], "") in present:
+                rows.append({**{c: entry.get(c, "") for c in REVIEW_COLS}, "sha256": digest})
+            else:
+                missing.append(entry["source"])
+                log.warning("Waiting recording missing from review_queue.csv: %s", entry["source"])
+    return rows, missing
+
+
 def queue_reviews(s: Settings, state: dict) -> None:
     """Put recordings Claude wasn't sure about on the review list. The list is read again each time, so codes typed
     into it during a run are kept. If it is open in Excel, the rows wait in the state file for the next save."""
-    waiting = [(d, e) for d, e in state["files"].items() if e.get("listed") is False]
-    rows = read_review(s.review / "review_queue.csv")
-    _bind_legacy_rows(rows, state)
-    on_it = {(r["source"], r.get("sha256")) for r in rows if not r.get("done")}
-    rows += [{**{c: e.get(c, "") for c in REVIEW_COLS}, "approved_code": "", "done": "", "sha256": d}
-             for d, e in waiting if (e["source"], d) not in on_it]
+    rows, missing = _review_rows(s, state)
     try:
-        write_review(s, rows)
+        write_review(s, rows, missing)
     except PermissionError:
-        log.warning("review_queue.csv is open in another program; %d recording(s) will be added to it later", len(waiting))
+        log.warning("review_queue.csv is open in another program; will update it later")
         return
-    for _, e in waiting:
-        e.pop("listed")
+    for e in state["files"].values():
+        e.pop("listed", None)
 
 
 class Replaced(OSError):
@@ -253,12 +279,26 @@ def _check_writer(path):
             fcntl.fcntl(f, fcntl.F_SETLEASE, fcntl.F_RDLCK)
 
 
+@contextmanager
+def _staged_copy(dest_dir):
+    # Remove only our file. A held directory must not invalidate a published copy.
+    folder = Path(tempfile.mkdtemp(dir=dest_dir, prefix=".plaud-"))
+    temp = folder / "copy.part"
+    try:
+        yield temp
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+            folder.rmdir()
+        except OSError as exc:
+            log.warning("Could not remove temporary copy folder %s: %s", folder, exc)
+
+
 def safe_copy(src: Path, dest_dir: Path, digest: str) -> tuple[Path, str]:
     """Copy src into dest_dir without overwriting anything. Returns (path, what happened)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     # Stage on this volume, out of sight of readers looking for finished transcripts.
-    with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".plaud-", ignore_cleanup_errors=True) as staging:
-        temp = Path(staging) / "copy.part"
+    with _staged_copy(dest_dir) as temp:
         shutil.copyfile(src, temp)
         _check_writer(src)
         if sha256_file(temp) != digest:
@@ -493,15 +533,22 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                 res = call_json(client, model=s.model, effort=s.effort, system=system, user_text=prompt,
                                 schema=sch, use_fallbacks=s.use_fallbacks, on_answer=checkpoint)
             except BaseException as e:
-                if answer is not None:
-                    raise
-                _drop_answer(guard)
-                if not isinstance(e, Exception):
+                if answer is not None or not isinstance(e, Exception):
                     raise
                 if cost_nothing(e):
                     budget.cancel()
+                    _drop_answer(guard)
                 else:
                     counts["spent_usd"] += budget.assume_spent(type(e).__name__)
+                    why = "The reply was lost and the call may have been paid for. Please choose a book."
+                    state["files"][digest] = {"source": key, "status": "review", "listed": False,
+                                              "why_in_review": why, "note": type(e).__name__}
+                    counts["failed"] += 1
+                    counts["to_review"] += 1
+                    log.warning("%s: %s", fp, why)
+                    atomic_write_json(state_path, state)
+                    _drop_answer(guard)
+                    continue
                 if is_fatal(e):
                     if done:
                         queue_reviews(s, state)
@@ -611,10 +658,9 @@ def apply_review(s: Settings, books: list[dict]) -> dict:
     if _review_overlap(s, books):
         return {"filed": 0, "left_alone": 0, "problems": ["Choose a separate review folder."]}
     by_code = {b["code"].upper(): b for b in books}
-    rows = read_review(s.review / "review_queue.csv")
     state_path = s.state / "processed.json"
     state = load_state(state_path)
-    _bind_legacy_rows(rows, state)
+    rows, missing = _review_rows(s, state)
     counts = {"filed": 0, "left_alone": 0, "problems": []}
     for r in rows:
         code = (r.get("approved_code") or "").strip().upper()
@@ -675,7 +721,7 @@ def apply_review(s: Settings, books: list[dict]) -> dict:
         log.info("approved %s -> %s (%s)", src.name, dest, what)
     atomic_write_json(state_path, state)  # first: the copies are made, whatever happens to the list
     try:
-        write_review(s, rows)
+        write_review(s, rows, missing)
     except PermissionError:
         counts["problems"].append("review_queue.csv is open in another program. The filing is recorded; "
                                   "close it and run this again to bring the list up to date.")
