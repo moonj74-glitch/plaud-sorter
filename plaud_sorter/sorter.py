@@ -257,7 +257,7 @@ def safe_copy(src: Path, dest_dir: Path, digest: str) -> tuple[Path, str]:
     """Copy src into dest_dir without overwriting anything. Returns (path, what happened)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     # Stage on this volume, out of sight of readers looking for finished transcripts.
-    with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".plaud-") as staging:
+    with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".plaud-", ignore_cleanup_errors=True) as staging:
         temp = Path(staging) / "copy.part"
         shutil.copyfile(src, temp)
         _check_writer(src)
