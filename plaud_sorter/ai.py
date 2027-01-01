@@ -62,7 +62,15 @@ def worth_waiting(e: Exception) -> bool:
     return status in (429, 503, 529) or (not isinstance(status, int) and cost_nothing(e))
 
 
-def call_json(
+def call_json(client, *, on_answer=None, **kwargs):
+    """Checkpoint a completed reply before returning it to the sorting loop."""
+    result = _request(client, **kwargs)
+    if on_answer is not None:
+        on_answer(result)
+    return result
+
+
+def _request(
     client,
     *,
     model: str,

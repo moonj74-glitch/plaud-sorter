@@ -200,7 +200,7 @@ class Intake:
         """What the scheduled sorter already decided about this exact transcript. Costs nothing: it only
         reads that program's own record."""
         try:
-            files = json.loads((self.settings.state / 'processed.json').read_text(encoding='utf-8'))['files']
+            files = json.loads((self.settings.state / 'processed.json').read_text(encoding='utf-8-sig'))['files']
             r = files.get(digest) or {}
             # PS-3 (Round 5): what Jason approved on the review list wins over what the sorter first suggested.
             chosen = str(r.get('approved_code') or '').strip().upper()
