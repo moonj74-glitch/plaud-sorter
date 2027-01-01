@@ -1,5 +1,6 @@
 import csv
 import json
+import time
 from pathlib import Path
 
 import docx
@@ -230,7 +231,7 @@ def test_usage_json_machine_readable(tmp_path, capsys):
     _, _, cfg = setup(tmp_path)
     log = tmp_path / "review" / "_state" / "usage.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
-    log.write_text(json.dumps({"time": "2026-12-16T10:00:00", "program": "plaud-sorter", "cost_usd": 0.5, "input_tokens": 10, "output_tokens": 5}) + "\n", encoding="utf-8")
+    log.write_text(json.dumps({"time": time.strftime("%Y-%m-01T10:00:00"), "program": "plaud-sorter", "cost_usd": 0.5, "input_tokens": 10, "output_tokens": 5}) + "\n", encoding="utf-8")
     assert main(["--config", str(cfg), "--usage", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["month"] and payload["calls"] == 1
