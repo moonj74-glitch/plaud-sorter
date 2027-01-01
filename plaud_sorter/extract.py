@@ -1,6 +1,7 @@
 """Read text out of .docx, .pdf, .txt, .md and .srt files (read-only)."""
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
 
 TEXT_EXTS = {".txt", ".md", ".markdown", ".srt", ".vtt"}
@@ -60,14 +61,16 @@ def as_it_reads(document) -> None:
             anchor.addnext(child)
 
 
-def extract_text(path: Path) -> str:
-    ext = path.suffix.lower()
+def extract_text(path: Path | BytesIO) -> str:
+    """Read a path or a named in-memory snapshot of an export."""
+    ext = Path(path.name).suffix.lower()
+    source = str(path) if isinstance(path, Path) else path
     if ext in TEXT_EXTS:
-        return decode_text(path.read_bytes())
+        return decode_text(path.read_bytes() if isinstance(path, Path) else path.read())
     if ext == ".docx":
         import docx  # python-docx
 
-        d = docx.Document(str(path))
+        d = docx.Document(source)
         as_it_reads(d)
         parts = [p.text for p in d.paragraphs]
         for table in d.tables:
@@ -77,7 +80,7 @@ def extract_text(path: Path) -> str:
     if ext == ".pdf":
         from pypdf import PdfReader
 
-        reader = PdfReader(str(path))
+        reader = PdfReader(source)
         pages = []
         for i, page in enumerate(reader.pages, 1):
             try:

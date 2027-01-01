@@ -8,6 +8,7 @@ and it never overwrites a file already in a book folder.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -15,6 +16,8 @@ import math
 import os
 import re
 import shutil
+import tempfile
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -112,7 +115,7 @@ class Settings:
 
 
 def _norm(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+    return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFC", s.casefold())).strip()
 
 
 def resolve_books(s: Settings, books: list[dict]) -> list[dict]:
@@ -129,16 +132,19 @@ def resolve_books(s: Settings, books: list[dict]) -> list[dict]:
         if b.get("folder"):
             b["folder"] = str(s.p(b["folder"]))
         else:
-            code = b["code"].lower()
+            code = _norm(b["code"])
             names = [_norm(n) for n in [b["title"].split("(")[0], *b.get("aliases", [])] if _norm(n)]
-            matches = []
+            matches = set()
+            definite = set()
             for d in subdirs:
                 name = _norm(d.name)
-                if code in name.split() or any(name == n or name.startswith(n + " ") for n in names):
-                    matches.append(d)
-            matches = list({d.resolve(): d for d in matches}.values())  # the same folder listed twice is one place
-            if len(matches) == 1:
-                b["folder"] = str(matches[0])
+                if (code and code in name.split()) or name in names:
+                    definite.add(d.resolve())
+                    matches.add(d.resolve())
+                elif any(name.startswith(n + " ") for n in names):
+                    matches.add(d.resolve())  # a prefix raises doubt but cannot establish ownership
+            if len(matches) == 1 and definite:
+                b["folder"] = str(next(iter(definite)))
         out.append(b)
     return out
 
@@ -187,26 +193,27 @@ def write_review(s: Settings, rows: list[dict]) -> None:
     atomic_write_text(s.review / "REVIEW-QUEUE.md", "\n".join(md) + "\n")
 
 
+def _bind_legacy_rows(rows, state):
+    """Only an already-listed, unique review can establish a legacy row's identity."""
+    for row in rows:
+        if row.get("done") or row.get("sha256"):
+            continue
+        matches = [digest for digest, entry in state["files"].items()
+                   if entry["source"] == row["source"] and entry["status"] == "review"
+                   and entry.get("listed") is not False]
+        if len(matches) == 1:
+            row["sha256"] = matches[0]
+
+
 def queue_reviews(s: Settings, state: dict) -> None:
     """Put recordings Claude wasn't sure about on the review list. The list is read again each time, so codes typed
     into it during a run are kept. If it is open in Excel, the rows wait in the state file for the next save."""
     waiting = [(d, e) for d, e in state["files"].items() if e.get("listed") is False]
     rows = read_review(s.review / "review_queue.csv")
-    # A row is the same row only for the same name AND the same contents. Rows from before the sha256 column match
-    # by name alone, as before, except when the file now holds other contents (PS-2: new contents, same name).
-    on_it = {(r["source"], r.get("sha256") or "") for r in rows if not r.get("done")}
-
-    def listed(d, e):
-        if (e["source"], d) in on_it:
-            return True
-        if (e["source"], "") in on_it:  # an older row with no sha256: same contents unless the file changed
-            try:
-                return sha256_file(Path(e["source"])) == d
-            except OSError:
-                return True
-        return False
+    _bind_legacy_rows(rows, state)
+    on_it = {(r["source"], r.get("sha256")) for r in rows if not r.get("done")}
     rows += [{**{c: e.get(c, "") for c in REVIEW_COLS}, "approved_code": "", "done": "", "sha256": d}
-             for d, e in waiting if not listed(d, e)]
+             for d, e in waiting if (e["source"], d) not in on_it]
     try:
         write_review(s, rows)
     except PermissionError:
@@ -223,22 +230,26 @@ class Replaced(OSError):
 def safe_copy(src: Path, dest_dir: Path, digest: str) -> tuple[Path, str]:
     """Copy src into dest_dir without overwriting anything. Returns (path, what happened)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    target = dest_dir / src.name
-    n = 2
-    while target.exists():
-        if sha256_file(target) == digest:
-            return target, "already there"
-        target = dest_dir / f"{src.stem} (copy {n}){src.suffix}"
-        n += 1
-    try:
-        shutil.copyfile(src, target)  # not yet its read-only mark, which would stop the clean-up below
-        if sha256_file(target) != digest:  # replaced since it was read, so the decision isn't about this one
+    # Stage on this volume, out of sight of readers looking for finished transcripts.
+    with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".plaud-") as staging:
+        temp = Path(staging) / "copy.part"
+        shutil.copyfile(src, temp)
+        if sha256_file(temp) != digest:
             raise Replaced("the recording changed while it was being sorted")
-        shutil.copystat(src, target)
-    except OSError:
-        target.unlink(missing_ok=True)  # don't leave half a file in the book's folder
-        raise
-    return target, "copied"
+        shutil.copystat(src, temp)
+        n = 1
+        while True:
+            target = dest_dir / (src.name if n == 1 else f"{src.stem} (copy {n}){src.suffix}")
+            try:
+                if os.name == "nt":
+                    os.rename(temp, target)  # Windows refuses to replace an existing name
+                else:
+                    os.link(temp, target)  # unlike POSIX rename, never replaces
+                return target, "copied"
+            except FileExistsError:
+                if not target.is_symlink() and target.is_file() and sha256_file(target) == digest:
+                    return target, "already there"
+                n += 1
 
 
 def find_recordings(s: Settings) -> list[Path]:
@@ -247,7 +258,10 @@ def find_recordings(s: Settings) -> list[Path]:
         if not inbox.exists():
             log.warning("inbox not found: %s", inbox)
             continue
-        for dirpath, dirnames, filenames in os.walk(inbox):
+        def scan_error(exc):
+            log.warning("could not scan inbox folder %s: %s", exc.filename or inbox, exc)
+
+        for dirpath, dirnames, filenames in os.walk(inbox, onerror=scan_error):
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
             for name in sorted(filenames):
                 fp = Path(dirpath) / name
@@ -324,6 +338,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
         + (f" - {b['notes']}" if b.get("notes") else "") for b in books))
     sch = schema(codes)
     done = 0
+    unpriced = False
 
     for fp in find_recordings(s):
         counts["seen"] += 1
@@ -336,22 +351,47 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             counts["failed"] += 1
             continue
         prev = state["files"].get(digest)
-        if prev:
+        if prev and prev["status"] != "skipped":
             # API errors are retried on later runs, up to MAX_ATTEMPTS.
             auto_retry = prev["status"] == "error" and prev.get("attempts", 1) < MAX_ATTEMPTS
             if not (auto_retry or (retry_failed and prev["status"] in ("error", "declined"))):
                 counts["unchanged"] += 1
                 continue
         try:
-            text = extract_text(fp)
+            # Parse the very bytes verified against the state key, not a reopened path.
+            with io.BytesIO(fp.read_bytes()) as snapshot:
+                snapshot.name = fp.name
+                if hashlib.sha256(snapshot.getbuffer()).hexdigest() != digest:
+                    log.warning("recording changed before extraction; will retry: %s", fp)
+                    counts["failed"] += 1
+                    continue
+                text = extract_text(snapshot)
         except Unsupported:
             continue
         except Exception as e:
             state["files"][digest] = {"source": key, "status": "error", "note": f"could not read: {e}"}
             counts["failed"] += 1
             continue
-        if len(text.strip()) < 20:
-            state["files"][digest] = {"source": key, "status": "skipped", "note": "empty file"}
+        if not text.strip():
+            entry = state["files"].setdefault(digest, {"source": key, "status": "skipped", "note": "empty file"})
+            if key != entry["source"] and key not in entry.get("other_sources", []):
+                entry.setdefault("other_sources", []).append(key)
+            log.warning("empty transcript: %s", fp)
+            continue
+        answer_path = _answer_path(s, digest)
+        guard = answer_path.with_suffix(".unconfirmed")
+        kept = _kept_answer(s, digest)
+        unconfirmed = guard.exists()
+        if kept is None and (unconfirmed or len(text.strip()) < 20):
+            why = ("a previous call may have been paid for but its answer was not saved"
+                   if unconfirmed else "short transcript; please choose a book")
+            state["files"][digest] = {"source": key, "status": "review", "why_in_review": why,
+                                      "listed": False, "when": datetime.now().isoformat(timespec="seconds")}
+            counts["to_review"] += 1
+            log.warning("review: %s (%s)", fp, why)
+            if unconfirmed and not dry_run:
+                atomic_write_json(state_path, state)
+                _drop_answer(guard)
             continue
         body, partial = fit_text(text, s.max_chars)
         prompt = (f"Recording file: {fp.name}\nRecorded or exported: {recorded:%Y-%m-%d}\n"
@@ -359,13 +399,12 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                   + f"\n<recording>\n{body}\n</recording>")
         tries = prev.get("attempts", 1) if prev and prev["status"] == "error" else 0
         est = estimate_cost(s.model, system + prompt + json.dumps(sch), use_fallbacks=s.use_fallbacks)
-        kept = _kept_answer(s, digest)
         if kept is not None:
             # Paid for by an earlier run that could not finish recording it: use that answer, no new call.
             if dry_run:
                 log.info("would sort %s from the answer already paid for (no new charge)", fp)
                 continue
-            res, cost, answer = kept, 0.0, _answer_path(s, digest)
+            res, cost, answer = kept, 0.0, answer_path
             counts["recovered"] += 1
             log.info("using the answer already paid for: %s (no new charge)", fp)
         else:
@@ -381,12 +420,22 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                 budget.begin(est, program=PROGRAM, item=key, model=s.model)
             except CapReached as e:
                 counts["stopped_by_cap"] = str(e)
-                log.info("stopping: %s", e)
-                break
+                log.info("deferring %s: %s", fp, e)
+                continue  # a smaller recording may still fit both caps
+            # Reserve a durable, content-specific warning before a paid call. Even
+            # if no write succeeds afterwards, the next run can request review.
+            try:
+                atomic_write_text(guard, key)
+            except OSError:
+                budget.cancel()
+                raise
             try:
                 res = call_json(client, model=s.model, effort=s.effort, system=system, user_text=prompt,
                                 schema=sch, use_fallbacks=s.use_fallbacks)
-            except Exception as e:
+            except BaseException as e:
+                _drop_answer(guard)
+                if not isinstance(e, Exception):
+                    raise
                 if cost_nothing(e):
                     budget.cancel()
                 else:
@@ -404,10 +453,15 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                 atomic_write_json(state_path, state)
                 continue
             answer = _keep_answer(s, digest, key, res)
+            if answer is not None:
+                _drop_answer(guard)
+            else:
+                answer = guard  # remove only after processed.json is durable
             try:
                 cost = cost_of_usage(res.model, res.usage)
                 budget.record(program=PROGRAM, item=key, model=res.model, usage=res.usage, cost=cost, note=res.note)
             except PriceUnknown as e:
+                unpriced = True
                 cost = budget.assume_spent(f"answered by {res.model}, which has no listed price")
                 log.error("%s", e)
                 counts["stopped_by_cap"] = f"a call was answered by {res.model}, which has no listed price"
@@ -422,7 +476,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             counts["failed"] += 1
             atomic_write_json(state_path, state)
             _drop_answer(answer)
-            if counts["stopped_by_cap"]:
+            if unpriced:
                 break
             continue
 
@@ -465,7 +519,7 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
             log.info("filed %s -> %s (%s)", fp.name, dest, what)
         atomic_write_json(state_path, state)  # after every file, so a paid answer is never lost
         _drop_answer(answer)  # the record has it now
-        if counts["stopped_by_cap"]:
+        if unpriced:
             break
 
     if not dry_run:
@@ -486,6 +540,8 @@ def append_filing_log(s: Settings, state: dict) -> None:
     w.writeheader()
     for r in rows:
         w.writerow({k: csv_safe(v) for k, v in r.items()})
+        for source in r.get("other_sources", []):
+            w.writerow({k: csv_safe(v) for k, v in {**r, "source": source}.items()})
     try:
         atomic_write_text(s.review / "filing_log.csv", buf.getvalue())
     except PermissionError:
@@ -499,12 +555,16 @@ def apply_review(s: Settings, books: list[dict]) -> dict:
     rows = read_review(s.review / "review_queue.csv")
     state_path = s.state / "processed.json"
     state = load_state(state_path)
+    _bind_legacy_rows(rows, state)
     counts = {"filed": 0, "left_alone": 0, "problems": []}
     for r in rows:
         code = (r.get("approved_code") or "").strip().upper()
         if r.get("done") or not code:
             continue
         src = Path(r["source"])
+        if not r.get("sha256"):
+            counts["problems"].append(f"{src.name}: cannot verify this old approval; review the current export")
+            continue
         if code == NONE:
             r["done"] = "left alone " + datetime.now().strftime("%Y-%m-%d")
             counts["left_alone"] += 1
