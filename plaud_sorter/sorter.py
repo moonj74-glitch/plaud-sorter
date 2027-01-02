@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 from .ai import call_json, cost_nothing, is_fatal, worth_waiting
 from .budget import Budget, CapReached, PriceUnknown, attempts, cost_of_usage, estimate_cost, price_for
-from .extract import Unsupported, extract_text, fit_text
+from .extract import extract_text, fit_text
 from .util import atomic_write_json, atomic_write_text, csv_safe, sha256_file
 
 PROGRAM = "plaud-sorter"
@@ -54,9 +54,9 @@ Books:
 
 
 def _sureness(value) -> float:
-    """From 0 to 1. Anything else (a word, 85) means not sure at all, so Jason decides."""
+    """From 0 to 1. Anything else (a word, 85, true) means not sure at all, so Jason decides."""
     try:
-        n = float(value)
+        n = 0.0 if isinstance(value, bool) else float(value)
     except (TypeError, ValueError, OverflowError):
         return 0.0
     return n if 0 <= n <= 1 else 0.0
@@ -227,11 +227,33 @@ def _bind_legacy_rows(rows, state):
             claimed.add(matches[0])
 
 
+def _holds(path, digest) -> bool:
+    try:
+        return sha256_file(Path(path)) == digest
+    except OSError:
+        return False
+
+
+def _follow_moved(rows, state):
+    """A recording moved or renamed since it was listed: its row says where it is now."""
+    for r in rows:
+        entry = state["files"].get(r.get("sha256") or "")
+        if r.get("done") or not entry:
+            continue
+        others = entry.get("other_sources", [])
+        if others and not _holds(entry["source"], r["sha256"]):
+            now = next((p for p in others if _holds(p, r["sha256"])), None)
+            if now:
+                others[others.index(now)], entry["source"] = entry["source"], now
+        r["source"] = entry["source"]
+
+
 def _review_rows(s, state):
     sheet = s.review / "review_queue.csv"
     restore = not sheet.exists()
     rows = read_review(sheet)
     _bind_legacy_rows(rows, state)
+    _follow_moved(rows, state)
     for r in list(rows):  # a retried recording: its old, still unanswered row gives way to what is known now
         entry = state["files"].get(r.get("sha256"), {})
         if not r.get("done") and not r.get("approved_code") and entry.get("source") == r["source"]:
@@ -455,9 +477,8 @@ def run(s: Settings, books: list[dict], *, client=None, dry_run: bool = False,
                     counts["failed"] += 1
                     continue
                 text = extract_text(snapshot)
-        except Unsupported:
-            continue
         except Exception as e:
+            log.warning("could not read %s: %s", fp, e)
             state["files"][digest] = {"source": key, "status": "error", "note": f"could not read: {e}"}
             counts["failed"] += 1
             continue
@@ -705,7 +726,8 @@ def apply_review(s: Settings, books: list[dict]) -> dict:
             r["done"] = f"filed to {code} {before.get('when', '')[:10]}"  # the list was open when it was filed
             continue
         if not os.path.exists(src):
-            counts["problems"].append(f"{src.name}: recording no longer in the inbox")
+            counts["problems"].append(f"{src.name}: recording no longer in the inbox. If it was moved or "
+                                      "renamed there, run the sorter once, then this again")
             continue
         try:
             digest = sha256_file(src)
